@@ -651,55 +651,6 @@ def _vision_cpp(spec: ScaffoldSpec) -> str:
     return _unit([f"models/{spec.family}/vision.h"], [], spec.family, body)
 
 
-def _cpu_test_cpp(spec: ScaffoldSpec) -> str:
-    f = spec.family
-    incs = [
-        "models/common/registry.h",
-        f"models/{f}/arch.h",
-        f"models/{f}/names.h",
-        f"models/{f}/probe.h",
-        f"models/{f}/prompt.h",
-        "test_support.h",
-    ]
-    if spec.is_moe:
-        incs.insert(2, f"models/{f}/load_host.h")
-    moe_test = (
-        "\n\nvoid test_moe_spill_plan() {\n"
-        "    gpu::MemoryPlan plan{};\n"
-        "    plan.has_spilled_experts = true;\n"
-        f"    const models::{f}::ArchParams params{{}};\n"
-        f"    const auto spill = models::{f}::resolve_spill_plan(plan, params);\n"
-        "    ENGRAM_TEST_CHECK(spill.is_spilled);\n"
-        "    ENGRAM_TEST_EQ(static_cast<int>(spill.layer_vram_slots.size()), params.num_layers);\n"
-        "}"
-        if spec.is_moe
-        else ""
-    )
-    moe_call = "\n        test_moe_spill_plan();" if spec.is_moe else ""
-    inc_block = "\n".join(f'#include "{inc}"' for inc in incs)
-    return (
-        f"{inc_block}\n\n"
-        "namespace {\n\n"
-        "using namespace engram;\n\n"
-        "void test_family_probe_and_names() {\n"
-        f"    const models::Family& fam = models::{f}::family();\n"
-        f'    ENGRAM_TEST_CHECK(fam.name == "{f}");\n'
-        f'    ENGRAM_TEST_CHECK(fam.matches_arch("{f}"));\n'
-        "    const ModelConfig cfg = fam.default_config();\n"
-        f"    ENGRAM_TEST_EQ(cfg.hidden, models::{f}::k_default_hidden);\n"
-        f"    const models::{f}::ArchParams params{{}};\n"
-        f'    ENGRAM_TEST_CHECK(models::{f}::map_key("model.embed_tokens.weight", params).has_value());\n'
-        f'    ENGRAM_TEST_CHECK(models::{f}::chat_dialect().name == "{f}");\n'
-        f"}}{moe_test}\n\n"
-        "}  // namespace\n\n"
-        "int main() {\n"
-        f'    return engram::test::run("models_{f}", [] {{\n'
-        f"        test_family_probe_and_names();{moe_call}\n"
-        "    });\n"
-        "}\n"
-    )
-
-
 def plan_files(spec: ScaffoldSpec) -> dict[str, str]:
     f = spec.family
     base = f"src/models/{f}"
@@ -741,7 +692,6 @@ def plan_files(spec: ScaffoldSpec) -> dict[str, str]:
     if spec.vision:
         files[f"{base}/vision.h"] = _vision_h(spec)
         files[f"{base}/vision.cpp"] = _vision_cpp(spec)
-    files[f"tests/cpu/models/{f}.cpp"] = _cpu_test_cpp(spec)
     return dict(sorted(files.items()))
 
 
@@ -826,8 +776,6 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         *cuda_libs,
         "   )",
         f"   # Also add engram_model_{f} to engram_engine_cuda (PUBLIC).",
-        "",
-        f"   engram_add_test(cpu models_{f} tests/cpu/models/{f}.cpp engram_model_{f}_host engram_models_common_host engram_gpu_host)",
     ])
 
 

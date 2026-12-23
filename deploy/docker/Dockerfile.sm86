@@ -11,7 +11,7 @@ ARG JOBS=
 WORKDIR /src
 COPY . .
 
-RUN cmake --preset sm86 -DENGRAM_STATIC_CUDA=ON -DENGRAM_BUILD_TESTS=OFF \
+RUN cmake --preset sm86 -DENGRAM_STATIC_CUDA=ON \
     && cmake --build build/sm86 --target engram -j "${JOBS:-$(nproc)}" \
     && strip build/sm86/engram
 

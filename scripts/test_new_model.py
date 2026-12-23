@@ -40,21 +40,18 @@ def run_cmd(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
-def collect_model_and_test_files(root: Path, family: str) -> set[str]:
+def collect_model_files(root: Path, family: str) -> set[str]:
     found: set[str] = set()
     fam_dir = root / "src" / "models" / family
     if fam_dir.is_dir():
         for p in fam_dir.rglob("*"):
             if p.is_file():
                 found.add(p.relative_to(root).as_posix())
-    cpu_test = root / "tests" / "cpu" / "models" / f"{family}.cpp"
-    if cpu_test.is_file():
-        found.add(cpu_test.relative_to(root).as_posix())
     return found
 
 
 def assert_linters_clean(root: Path, label: str) -> None:
-    ss = run_cmd([sys.executable, str(STYLE_SCAN), str(root), "--include-tests", "--strict", "--strict-cosmetic"])
+    ss = run_cmd([sys.executable, str(STYLE_SCAN), str(root), "--strict", "--strict-cosmetic"])
     assert ss.returncode == 0, f"{label}: style_scan failed:\n{ss.stdout}\n{ss.stderr}"
     pl = run_cmd([sys.executable, str(PERF_LINT), "--strict", "--root", str(root)])
     assert pl.returncode == 0, f"{label}: perf_lint failed:\n{pl.stdout}\n{pl.stderr}"
@@ -114,12 +111,9 @@ def assert_template_invariants(
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
-    cpu_test = (root / "tests" / "cpu" / "models" / f"{family}.cpp").read_text(encoding="utf-8")
-    assert f'engram::test::run("models_{family}"' in cpu_test
     if is_moe:
         load_host = (fam_dir / "load_host.cpp").read_text(encoding="utf-8")
         assert "plan.has_spilled_experts" in load_host and "plan.spill_experts" not in load_host
-        assert "plan.has_spilled_experts" in cpu_test and "plan.spill_experts" not in cpu_test
         fwd_file = fam_dir / ("decode.cpp" if multi_phase else "forward.cpp")
         fwd_src = fwd_file.read_text(encoding="utf-8")
         assert "kernels::moe::decode_chunk_limit(" in fwd_src, f"{family}: MoE scaffold must use SSOT decode_chunk_limit"
@@ -151,7 +145,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/acme/load.cpp",
                 "src/models/acme/state.cpp",
                 "src/models/acme/forward.cpp",
-                "tests/cpu/models/acme.cpp",
             },
         ),
         (
@@ -182,7 +175,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/helios/spec.cpp",
                 "src/models/helios/vision.h",
                 "src/models/helios/vision.cpp",
-                "tests/cpu/models/helios.cpp",
             },
         ),
         (
@@ -209,7 +201,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/orion/dspark/load.cpp",
                 "src/models/orion/dspark/forward.cpp",
                 "src/models/orion/spec.cpp",
-                "tests/cpu/models/orion.cpp",
             },
         ),
         (
@@ -233,7 +224,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/vega/spec.cpp",
                 "src/models/vega/vision.h",
                 "src/models/vega/vision.cpp",
-                "tests/cpu/models/vega.cpp",
             },
         ),
     ]
@@ -244,7 +234,7 @@ def test_scaffold_combinations_and_linters() -> None:
             seed_minimal_repo(root)
             proc = run_cmd([sys.executable, str(NEW_MODEL), family, *flags, "--root", str(root)])
             assert proc.returncode == 0, f"{label}: scaffold failed:\n{proc.stdout}\n{proc.stderr}"
-            got = collect_model_and_test_files(root, family)
+            got = collect_model_files(root, family)
             assert got == expected, f"{label}: file mismatch\n  missing={expected - got}\n  extra={got - expected}"
             drafter = flags[flags.index("--drafter") + 1] if "--drafter" in flags else "none"
             assert_template_invariants(

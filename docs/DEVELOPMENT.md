@@ -43,7 +43,7 @@ Rules of thumb:
 python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]
 ```
 
-This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and `tests/cpu/models/<family>.cpp`, and prints exact copy-pasteable registration snippets for `include/engram/types.h`, `src/models/common/model.h`, `src/models/common/registry.cpp`, `src/engine/live.cpp`, and `CMakeLists.txt`. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
+This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and prints exact copy-pasteable registration snippets for `include/engram/types.h`, `src/models/common/model.h`, `src/models/common/registry.cpp`, `src/engine/live.cpp`, and `CMakeLists.txt`. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
 2. **Use `nn::Ctx` for single-source-of-truth scratch sizing and execution.** Run the exact same forward function once with `nn::Ctx::measure()` to compute peak bytes, allocate once in a `cuda::Arena`, and execute with `nn::Ctx::over(ptr, bytes, stream)`:
 
 ```cpp
@@ -71,32 +71,25 @@ run_block(ctx, live_blk, h);
 ```
 
 3. **Reuse `src/models/common/`** for CUDA Graph capture and LRU replay via `model::GraphCache` and `model::capture_or_replay` (`src/models/common/graph.h`), and register the family in `src/models/common/registry.cpp`.
-4. **Register explicit CMake targets** (`engram_model_<family>_host`, `engram_model_<family>`) in [CMakeLists.txt](../CMakeLists.txt) and add CPU tests in `tests/cpu/` plus L0 GPU parity tests in `tests/l0/`.
+4. **Register explicit CMake targets** (`engram_model_<family>_host`, `engram_model_<family>`) in [CMakeLists.txt](../CMakeLists.txt).
 
 ## Build and Verification Commands (`CMakePresets.json`)
 
-Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests`, `cpu-asan`, `cpu-tsan`, `sm86`, `sm89`, `sm120`, `sm121`, `dev`, `release`) so cross-worktree `ccache` stays hot:
+Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu`, `sm86`, `sm89`, `sm120`, `sm121`, `dev`, `release`) so cross-worktree `ccache` stays hot:
 
 ```bash
 # 1. Static lint & style gates (must exit 0 with 0 violations)
 python3 scripts/perf_lint.py --strict
-python3 scripts/style_scan.py . --include-tests --strict
+python3 scripts/style_scan.py . --strict
 
-# 2. CPU-only and sanitizer workflows (no GPU required)
-cmake --workflow --preset cpu-tests
-cmake --workflow --preset cpu-asan
-cmake --workflow --preset cpu-tsan
+# 2. CPU-only build (no GPU required)
+cmake --preset cpu
+cmake --build --preset cpu --parallel 4
 
 # 3. GPU Release build (--preset sm89 on RTX 4090, --preset sm86 on RTX 3090, --preset dev for 86;89;120 + sm_120a)
 cmake --preset dev
 cmake --build --preset dev --parallel 4
 
-# 4. Test tiers: CPU-only, L0 GPU kernels/primitives, L1 full-model checks
-CUDA_VISIBLE_DEVICES="" ctest --test-dir build/dev --output-on-failure -L cpu
-ctest --test-dir build/dev --output-on-failure -L l0
-ctest --test-dir build/dev --output-on-failure -L l1
-
-# 5. Law 4 zero-spill audit & multi-warp CUDA sanitizer
+# 4. Law 4 zero-spill audit
 python3 scripts/check_spills.py build/dev --strict-hot
-python3 scripts/check_cuda_sanitizers.py build/dev
 ```

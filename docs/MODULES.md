@@ -51,7 +51,7 @@ engram (single CLI binary: src/cli)
                           └── engram_core_host              [CUDA-free leaf: zero include/engram/ deps]
 ```
 
-**CPU-only build (`ENGRAM_ENABLE_CUDA=OFF`, preset `cpu-tests`):** builds every CUDA-free library (`engram_core_host`, `engram_edit_host`, `engram_weights`, `engram_gpu_host`, `engram_tier_host`, `engram_lora_host`, `engram_models_common_host`, `engram_model_{inkling2,qwen35,qwen4,deepseek,nemochonk}_host`, `engram_models_registry_host`, `engram_text`, `engram_image`, `engram_engine_host`, `engram_serve`) and all pure-CPU `tests/cpu/<domain>/*.cpp` + `tests/fuzz/fuzz_corpus_replay.cpp` targets with zero `#ifdef ENGRAM_ENABLE_CUDA` hacks and zero CUDA headers. Each test links ONLY the library it tests.
+**CPU-only build (`ENGRAM_ENABLE_CUDA=OFF`, preset `cpu`):** builds every CUDA-free library (`engram_core_host`, `engram_edit_host`, `engram_weights`, `engram_gpu_host`, `engram_tier_host`, `engram_lora_host`, `engram_models_common_host`, `engram_model_{inkling2,qwen35,qwen4,deepseek,nemochonk}_host`, `engram_models_registry_host`, `engram_text`, `engram_image`, `engram_engine_host`, `engram_serve`) with zero `#ifdef ENGRAM_ENABLE_CUDA` hacks and zero CUDA headers.
 
 ---
 
@@ -160,19 +160,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 
 ---
 
-## 4. Test Layout (`tests/common/`, `tests/cpu/<domain>/<name>.cpp`, `tests/l0/`, `tests/l1/`, `tests/fuzz/`, Target-Scoped Linking)
-
-Tiny helper-only library `engram_test_support` (assertion macros + timing + shared fixtures in `tests/common/`, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `ENGRAM_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs; `scripts/check_cuda_sanitizers.py` auto-discovers all `-L l0` tests via CTest for `memcheck`/`synccheck`/`racecheck`/`initcheck`.
-
-- **`tests/common/`**: shared test fixtures and helpers (`test_support.h`, `gpu_support.h`, `plan_fixtures.h`, `gguf_writer.h`, `pack_v3_writer.h`, `tq_tables.h`, `test_chat_format.h`, `serve_fixture.h`, `{inkling2,nemochonk,qwen4}_chat_fixture.h`).
-- **`tests/cpu/<domain>/` & `tests/fuzz/`** (`ctest -L cpu`): organized into 12 1-level domain subfolders matching `src/` (`core/`, `weights/`, `gpu/`, `nn/`, `models/`, `spec/`, `engine/`, `tier/`, `text/`, `image/`, `serve/`, `cli/`, plus `tests/fuzz/fuzz_corpus_replay.cpp`).
-- **`tests/l0/`** (`ctest -L l0`, GPU synthetic + FP64 oracles + bit-lock hashes + `check_cuda_sanitizers.py`).
-- **`tests/l1/`** (`ctest -L l1`, GPU + model weights):
-  `model_contract`, `model_layer`, `model_reuse`, `model_decode_graph` (eager vs graphed bit-identity via `Options::use_cuda_graphs`), `model_prefill`, `model_drafter`, `model_vision`.
-
----
-
-## 5. CLI Serving Reference (`engram serve` / `bench` / `ppl` / `validate`)
+## 4. CLI Serving Reference (`engram serve` / `bench` / `ppl` / `validate`)
 
 > For the complete flag, alias, profile, warmup preset, and `ENGRAM_*` environment variable reference across all 7 subcommands (`serve`, `warmup`, `suffix-build`, `bench`, `ppl`, `validate`, `doctor`), see [CLI.md](CLI.md).
 
@@ -200,6 +188,6 @@ engram serve /path/to/Inkling-2-Mini \
 
 ---
 
-## 6. Planned / Roadmap Specs
+## 5. Planned / Roadmap Specs
 
 - **[Continuous Batched Decode (`B > 1`), 3-Tier Prompt Caching & Cloud Provider Hosting](specs/batched_decode.md):** Approved architecture spec for unified paged KV (`B = 1..32`), RadixTree 3-tier prefix cache with exact multi-tenant isolation, and zero-regression `B = 1` speculative handoff.

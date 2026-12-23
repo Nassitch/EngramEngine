@@ -4,9 +4,11 @@
 
 ## Read First
 
-Before editing `src/`, `include/`, or `tests/`, follow the core engineering guides plus [DESIGN.md](DESIGN.md):
+This fork has no `tests/` tree: ignore every `ctest`, `cpu-tests`/`cpu-asan`/`cpu-tsan`, `test_kernels_*`, L0/L1 and `check_cuda_sanitizers.py` step that `docs/HOUSE/` still describes.
+
+Before editing `src/` or `include/`, follow the core engineering guides plus [DESIGN.md](DESIGN.md):
 - [docs/CODING_STYLE.md](docs/CODING_STYLE.md): single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, `nn::Ctx` single-source scratch sizing, Rewrite Never Wrap, RAII GPU resources, Windows MSVC `/W4` + CUDA 12.8 rules, and zero prose comments.
-- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[engram:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, `check_cuda_sanitizers.py`, and `profile_mem.py`.
+- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[engram:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, and `profile_mem.py`.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): layer architecture, adding a new LLM family under `src/models/<family>/`, and `CMakePresets.json` build/test/spill commands.
 - [docs/MODULES.md](docs/MODULES.md) & [docs/CLI.md](docs/CLI.md): module map, public seams, test inventory, and complete CLI flag reference.
 
@@ -42,17 +44,13 @@ Keep the layer dependency DAG strictly acyclic:
 
 ## Pre-Merge Gates & SOTA Verification Matrix
 
-- **Single-command verification gate (SSOT):** Run **`python3 scripts/premerge_gate.py --build <dir> --mode <lint|cpu|gpu|auto>`** (`lint`: `style_scan --strict`, `perf_lint --strict`, all `scripts/test_*.py`; `cpu`: `lint` + 0-skip `ctest -L cpu` under `CUDA_VISIBLE_DEVICES=""` + `5×` `ctest -L mt`; `gpu`: `cpu` + `check_spills.py --strict-hot` + `ctest -L l0` + `check_cuda_sanitizers.py`).
+- **Single-command verification gate (SSOT):** Run **`python3 scripts/premerge_gate.py --build <dir> --mode <lint|gpu|auto>`** (`lint`: `style_scan --strict`, `perf_lint --strict`, all `scripts/test_*.py`; `gpu`: `lint` + `check_spills.py --strict-hot` + `check_dead_kernels.py`).
 
 | Layer / Gate | Exact Command | What It Guards & When Agents Must Run It |
 | :--- | :--- | :--- |
-| **Single-command pre-merge gate** | `python3 scripts/premerge_gate.py --build build/sm89 --mode <lint\|cpu\|gpu\|auto>` | Mandatory before every PR/handoff (`lint` ~20s; `cpu` 0-skip CPU + `5×` `-L mt`; `gpu` adds spills + `-L l0` + CUDA sanitizers). |
-| **CPU unit & serve tests** | `cmake --workflow --preset cpu-tests` | Zero-GPU host suite (parsers, registry, tokenizer, HTTP/SSE, scheduler, C API). |
-| **Host ASan + LSan + UBSan** | `cmake --workflow --preset cpu-asan` | Memory/UB/leak gate (`scripts/lsan.supp`). Run on parser, HTTP, C ABI, RAII, or memory edits. |
-| **Host ThreadSanitizer (`5×`)** | `cmake --workflow --preset cpu-tsan` + `python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5` | Data-race & lock-order gate across server, scheduler, and concurrency suites. |
+| **Single-command pre-merge gate** | `python3 scripts/premerge_gate.py --build build/sm89 --mode <lint\|gpu\|auto>` | Mandatory before every PR/handoff (`gpu` adds the spill and dead-kernel audits). |
 | **SASS register spills** | `python3 scripts/check_spills.py build/dev --strict-hot` | Enforces `0` hot spills (`STACK:0 LOCAL:0 0 STL/LDL`) across `sm_86`/`sm_89`/`sm_120`/`sm_120a`. |
 | **Refactor parity guard** | `python3 scripts/check_refactor_parity.py snapshot --repo . --build build/sm89 --out <before>.json` + `compare --before <before>.json --after <after>.json [--rename-map old=new]` | 5-way mechanical conservation gate for multi-file refactors/splits: critical compile/SIMD flags, CUDA kernels & spills, CTest targets, source markers (`perf::state().note`, NVTX, model registration), and exported `engram::` symbols. |
-| **CUDA sanitizers (GPU)** | `python3 scripts/check_cuda_sanitizers.py --build build/sm89` (`--filter <regex>`) | Auto-discovers `-L l0` GPU tests via CTest JSON (`memcheck+synccheck+racecheck`; targeted `--filter` for fast loops). |
 | **VRAM / RSS leak gate** | `python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/engram bench ...` | Enforces `0 MiB` VRAM/RSS/FD leak across repeated runs. |
 | **Nsight Systems / Compute** | `./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/engram_profile -- ...` / `./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/engram_ncu -k "<rx>" -- ...` | CUDA Graph replay sanity, idle-gap audit, and Tensor Core / stall-bound roofline profiling. |
 | **nsys SQLite budget gate** | `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite [--expect-pruned-head] --baseline <base>.json --max-regress-pct 3.0 --strict` | Fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallback kernels, or `> 3%` per-category `ms/rnd` regressions. |
@@ -61,7 +59,7 @@ Keep the layer dependency DAG strictly acyclic:
 
 ### 1. Static Perf-Lint & Style Scan Rules
 
-Enforced automatically by `python3 scripts/premerge_gate.py --mode lint` (`scripts/perf_lint.py --strict` and `scripts/style_scan.py . --include-tests --strict`):
+Enforced automatically by `python3 scripts/premerge_gate.py --mode lint` (`scripts/perf_lint.py --strict` and `scripts/style_scan.py . --strict`):
 
 Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semantic helpers (reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/` (`device-sync`).
@@ -75,7 +73,7 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 - Unbounded `PinnedHost`, `MappedHost`, `cudaHostRegister`, `cudaHostAlloc`, or `cudaMallocHost` allocations without checking `ram_available_bytes`, `ram_total_bytes`, `budget`, or `cuda::try_pin()` (`unbounded-pin`).
 - Upward layer includes across `kernels/`, `lora/`, `nn/`, `edit/`, `text/`, or `models/common/` (`layer-include-leak`), model-specific predicates/identifiers (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) leaked into shared layers (`kernels/`, `nn/`, `text/`, `lora/`, `edit/`, and `models/common/` excl. `registry.cpp` & `model.h`) (`model-leak-identifier`), hot-path hazards inside `src/models/<family>/{mtp,dspark}/{forward,slots}.cpp`, and nested generic-lambda `constexpr` captures in host code that break MSVC/CUDA 12.8 (`msvc-nested-lambda-capture`).
 
-Mechanical structural & layout gates blocked by `scripts/style_scan.py . --include-tests --strict`:
+Mechanical structural & layout gates blocked by `scripts/style_scan.py . --strict`:
 - `slop_filename`: bans `_(helpers?|utils?|misc).(h|hpp|cuh|cpp|cu)` under `src/` and `*_common.*` inside `common/` (shrinking legacy allowlist enforced by `stale_allowlist`).
 - `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{models/common,nn,kernels,lora,edit,text}/`.
 - `canonical_filename` & `model_family_allowlist` & `stale_allowlist`: enforces canonical filenames (`mtp/{load,forward,slots}.cpp`, `dspark/{load,forward}.cpp`, banning `mtp_load.*`, `mtp_slots.*`, `dspark_slots.*`, and non-canonical family subdirs outside `kernels/`, `mtp/`, `dspark/`) and deletes retired entries from structural allowlists.
@@ -108,14 +106,14 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - `cuda_gpu_mem_time_sum`: large unexpected Host-to-Device or Device-to-Host copy stalls during decode steps.
 - `profile_ncu.sh`: `STALL-BOUND` hot kernels (`long_sb`, `short_sb`, `barrier`, `mio`, `lg`) or low `TC%` where Tensor Cores should dominate.
 - **Mandatory 3-tier verification balance (speed in inner loops, zero blind spots at merge/release):**
-  - **Tier 1 — Inner loop (`<= 90s`, per commit):** `premerge_gate.py --mode lint` (`~20s`) + targeted `ccache` build + affected CPU/L0 tests (`1–5s` each) + offline multi-arch `check_spills.py --strict-hot` (`.cu`/`.cuh` only). Zero real-weight runs, zero cloud.
-  - **Tier 2 — PR merge gate (`<= 5–8 min` on 1 local GPU, zero cloud by default — NO blind merges):** `premerge_gate.py --mode cpu` + diff-scoped L0/spills + **trait-routed real-weight BEFORE → AFTER check** (`check_serve_identity.py --concurrency 4 --long-prompt` + `validate` + speed compare vs saved `main` baseline / `check_nsys_budget.py --strict`, failing on `> 3%` regression):
+  - **Tier 1 — Inner loop (`<= 90s`, per commit):** `premerge_gate.py --mode lint` (`~20s`) + targeted `ccache` build + offline multi-arch `check_spills.py --strict-hot` (`.cu`/`.cuh` only). Zero real-weight runs, zero cloud.
+  - **Tier 2 — PR merge gate (`<= 5–8 min` on 1 local GPU, zero cloud by default — NO blind merges):** `premerge_gate.py --mode gpu` + **trait-routed real-weight BEFORE → AFTER check** (`check_serve_identity.py --concurrency 4 --long-prompt` + `validate` + speed compare vs saved `main` baseline / `check_nsys_budget.py --strict`, failing on `> 3%` regression):
     - *Single-family edit (`src/models/<family>/` only):* verify **that family only**.
     - *Shared kernel/nn/common/lora/edit:* verify **1 representative checkpoint per affected architecture trait** (e.g., dense, MoE, hybrid, drafter — never `O(N)` all families on routine PRs, and never single-trait sign-off when touching multi-trait code).
     - *Engine/VMM/tier/serve edit:* run `scripts/release_gate_gpu.py --tier quick` (`~3–5 min`).
     - *Cloud GPU trigger:* run cloud `sm_120`/`sm_120a` ONLY when the diff touches arch-specific PTX/PDL/MMA/TMA/`sm_120*` dispatch, Blackwell quant paths, or a perf wave.
   - **Tier 3 — Pre-release gate (before any release tag):** run `scripts/release_gate_gpu.py --tier release --with-truetok --with-nsys` across **all shipped families** and target GPUs (`0` forbidden fallbacks, `0` live graph storms, `<= 3%` category regression).
-  - **Push invariants down:** whenever a bug escapes, codify its cheapest repro as a `2–15s` lint, CPU, or synthetic L0 test rather than bloating Tier 2.
+  - **Push invariants down:** whenever a bug escapes, codify its cheapest repro as a `2–15s` lint rather than bloating Tier 2.
 
 ## Fast Local Build & Host Resource Discipline
 
@@ -123,16 +121,15 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
   - **Build inside the worktree (`<wt>/build/sm89` or `<wt>/build/sm86`, matching `CMakePresets.json`) — NEVER a sibling `../build-foo` directory.** Sibling build dirs encode the worktree folder name into `-I../wt-name/src` and yield `0%` cross-worktree cache hits; nested `<wt>/build/<preset>` yields ~`100%` direct hits across worktrees.
   - **Set `CCACHE_BASEDIR=/mnt/stash4t` locally (automatic in `sfumato-guard`) and `CCACHE_BASEDIR=<wt>` on 3090.**
   - **Never disable `ccache` globally (`-DCMAKE_CUDA_COMPILER_LAUNCHER=""`)** if a single TU fails — retry only that single `.cu` file directly. Always use `ccache >= 4.10` for CUDA (older `4.5.1` segfaults wrapping `nvcc`). Delete finished worktrees and build directories immediately after merge.
-- **Narrow local targets + zero duplicate multi-arch rebuilds:** Build only `--preset sm86` (3090) or `--preset sm89` (4090) with the 1-2 touched library / L0 test targets (`--target test_kernels_*`) during iteration and `BIG_CHIEF_UNSLOP` passes — never re-link full `--target engram` unless CLI/engine/model wiring changed or running final end-to-end verification. Compile multi-arch spill audits (`sm_86`/`sm_89`/`sm_120a`, `python3 scripts/check_spills.py <build-dir> --strict-hot`) on the fast local 32-core host rather than the 3090 CPU; `BIG_CHIEF_UNSLOP` only recompiles `.cu` files it actually edited. Reserve the 3090 box primarily for GPU execution (`~/.ssh/config` `Host 3090` has `ServerAliveInterval 30` / `ServerAliveCountMax 3`).
+- **Narrow local targets + zero duplicate multi-arch rebuilds:** Build only `--preset sm86` (3090) or `--preset sm89` (4090) with the 1-2 touched library targets during iteration and `BIG_CHIEF_UNSLOP` passes — never re-link full `--target engram` unless CLI/engine/model wiring changed or running final end-to-end verification. Compile multi-arch spill audits (`sm_86`/`sm_89`/`sm_120a`, `python3 scripts/check_spills.py <build-dir> --strict-hot`) on the fast local 32-core host rather than the 3090 CPU; `BIG_CHIEF_UNSLOP` only recompiles `.cu` files it actually edited. Reserve the 3090 box primarily for GPU execution (`~/.ssh/config` `Host 3090` has `ServerAliveInterval 30` / `ServerAliveCountMax 3`).
 - **Physical host guard (`sfumato-guard`) & zero `/tmp` RAM waste:** Wrap every local build (`sfumato-guard build`) and heavy GPU/RAM run (`sfumato-guard gpu`) in `/home/lurenss/.local/bin/sfumato-guard` (separate `/tmp/sfumato_build.lock` + `/tmp/sfumato_gpu.lock` + atomic `/tmp/sfumato_admit.lock` with peer-aware `MemAvailable` admission, 14 GiB / 38 GiB cgroup cap, 0 swap, live host-RAM watchdog, `NVME_TMP=/mnt/stash4t/tmp`, automatic `CCACHE_BASEDIR` + C/C++/CUDA `ccache` launchers). Never place worktrees, build directories, or `--kv-disk` caches in `/tmp` (`tmpfs` = RAM); use NVMe (`/mnt/stash4t/engram-wt/` locally; `/media/zuppif/Cancro/inkling-lab/` on 3090 serialized via `flock /tmp/engram_3090_build.lock` and `flock /tmp/engram_3090_gpu.lock`).
-- **Targeted `compute-sanitizer` only:** Run `--tool racecheck` or `--tool synccheck` only on focused L0 kernel tests (`test_kernels_*`, `test_models_lora_fold`) — never full multi-block lifecycle tests. Use `--tool memcheck` for lifecycle tests.
 
 ## How We Work
 
 Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that matches your task:
 
-- **Every change:** Run `premerge_gate.py --mode lint` and `cpu-tests` (plus targeted L0 tests and `check_spills.py --strict-hot` if you touched `.cu`/`.cuh`).
-- **Bugfix:** Follow `THE_ISSUE_SURGEON` — reproduce the failure first, fix the root cause (no band-aids), and prove it passes after (plus ASan, `5×` TSan, and `check_serve_identity.py` for model/server bugs).
+- **Every change:** Run `premerge_gate.py --mode lint` (plus `check_spills.py --strict-hot` if you touched `.cu`/`.cuh`).
+- **Bugfix:** Follow `THE_ISSUE_SURGEON` — reproduce the failure first, fix the root cause (no band-aids), and prove it passes after (plus `check_serve_identity.py` for model/server bugs).
 - **Model or kernel optimization (target `95%` SOL / `95%` HBM — autonomous triggers, never wait to be asked):**
   - **Before coding:** Profile (`nsys`/`ncu`) and record (or reuse the latest saved `main`) baseline on the affected trait(s)/GPU(s) — add [`truetok`](https://github.com/chenwainuo/truetok) (`--tier core`) baseline for perf waves, quant/model PRs, and releases.
   - **Competitor-First Low-SOL Escalation:** Target **`95%` empirical HBM BW / `95%` SOL** on every hot decode/verify/prefill kernel (`>= 90%` HBM bar on memory-bound `M=1` decode). Whenever `nsys`/`ncu` shows **`< 75%` E2E HBM**, any hot kernel **`< 50%` SOL**, or any single kernel **`> 10%` of step time**, **STOP blind tuning** and automatically spawn **`GEMS_INDIANA_JONES` FIRST** (raid `basalt`, `perence`, `Sparkles`, `Strata`, `exllamav3`, `llama.cpp`, `vLLM`, `flashinfer` for that exact shape/kernel + booby traps) paired with **`ROOFLINE_WARLORD`** (Cold-L2 Graph `% SOL`, `ncu` stall audit, dual-CUDA `0` spills) before writing kernel code.

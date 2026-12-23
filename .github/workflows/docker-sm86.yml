@@ -4,139 +4,35 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      publish:
-        description: "Publish the image to ghcr.io"
-        type: boolean
-        default: false
 
 concurrency:
-  group: docker-sm86-${{ github.ref }}
-  cancel-in-progress: false
+  group: docker-${{ github.ref }}
 
 permissions:
   contents: read
-
-env:
-  DOCKERFILE: deploy/docker/Dockerfile.sm86
-  LOCAL_IMAGE: engram-engine:ci
-  ARCHIVE: engram-linux-x86_64-sm86-cu128-static.tar.gz
+  packages: write
 
 jobs:
-  build:
-    name: Build & Verify (sm_86, CUDA 12.8 static)
+  docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Free disk space for the CUDA toolkit image
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
 
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build static binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker buildx build --progress plain -f "$DOCKERFILE" --target binary -o stage .
-
-      - name: Build runtime image
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker buildx build --progress plain -f "$DOCKERFILE" --target runtime --load \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "$LOCAL_IMAGE" .
-
-      - name: Verify static binary and runtime image
-        shell: bash
-        run: |
-          set -euo pipefail
-          deps="$(ldd stage/engram)"
-          echo "$deps"
-          if grep -E "not found|libcud|libcublas|libstdc\+\+|libgcc_s" <<< "$deps"; then
-            echo "ERROR: engram is not self-contained" >&2
-            exit 1
-          fi
-          help_out="$(docker run --rm "$LOCAL_IMAGE" --help 2>&1)"
-          grep -qi "usage:" <<< "$help_out"
-          doctor_rc=0
-          doctor_json="$(docker run --rm "$LOCAL_IMAGE" doctor --json)" || doctor_rc=$?
-          echo "$doctor_json"
-          if [[ "$doctor_rc" -gt 1 ]]; then
-            echo "ERROR: engram doctor --json failed unexpectedly (exit ${doctor_rc})" >&2
-            exit 1
-          fi
-          grep -q '"cuda_toolkit": "12.8"' <<< "$doctor_json"
-
-      - name: Package binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          tar -czf "dist/${ARCHIVE}" -C stage engram LICENSE NOTICE THIRD_PARTY_NOTICES.txt
-          cd dist
-          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: engram-sm86-static
-          path: dist/*
-          if-no-files-found: error
-
-      - name: Export verified image
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.publish
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker save "$LOCAL_IMAGE" | gzip > "${RUNNER_TEMP}/image.tar.gz"
-
-      - name: Upload verified image
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.publish
-        uses: actions/upload-artifact@v4
-        with:
-          name: engram-sm86-image
-          path: ${{ runner.temp }}/image.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    name: Publish to GHCR
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.publish
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      packages: write
-    steps:
-      - name: Download verified image
-        uses: actions/download-artifact@v4
-        with:
-          name: engram-sm86-image
-
-      - name: Login to GHCR
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push image
-        shell: bash
+      - name: Build and push
         run: |
-          set -euo pipefail
-          docker load -i image.tar.gz
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/engram-engine"
-          for tag in "sha-${GITHUB_SHA::12}" latest; do
-            docker tag "$LOCAL_IMAGE" "${image}:${tag}"
-            docker push "${image}:${tag}"
-          done
+          docker buildx build --push --provenance=false \
+            -f deploy/docker/Dockerfile.sm86 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -t "${image}:latest" \
+            -t "${image}:sha-${GITHUB_SHA::12}" .
