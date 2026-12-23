@@ -1,8 +1,8 @@
-name: RTX 3090 Docker & Static Binary (sm_86)
+name: Build & Publish Docker Image
 
 on:
   pull_request:
-    paths: &build_paths
+    paths:
       - "src/**"
       - "include/**"
       - "third_party/**"
@@ -10,12 +10,14 @@ on:
       - "cmake/**"
       - "CMakeLists.txt"
       - "CMakePresets.json"
+      - "LICENSE"
+      - "NOTICE"
+      - "THIRD_PARTY_NOTICES.txt"
       - ".dockerignore"
       - "deploy/docker/Dockerfile.sm86"
       - ".github/workflows/docker-sm86.yml"
   push:
-    branches: [main, rtx3090-qwen4]
-    paths: *build_paths
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
@@ -32,7 +34,7 @@ permissions:
 
 env:
   DOCKERFILE: deploy/docker/Dockerfile.sm86
-  LOCAL_IMAGE: engram-3090:ci
+  LOCAL_IMAGE: engram-engine:ci
   ARCHIVE: engram-linux-x86_64-sm86-cu128-static.tar.gz
 
 jobs:
@@ -64,7 +66,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker buildx build --progress plain -f "$DOCKERFILE" --target runtime --load -t "$LOCAL_IMAGE" .
+          docker buildx build --progress plain -f "$DOCKERFILE" --target runtime --load \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$LOCAL_IMAGE" .
 
       - name: Verify static binary and runtime image
         shell: bash
@@ -92,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          tar -czf "dist/${ARCHIVE}" -C stage engram LICENSE THIRD_PARTY_NOTICES.txt
+          tar -czf "dist/${ARCHIVE}" -C stage engram LICENSE NOTICE THIRD_PARTY_NOTICES.txt
           cd dist
           sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
 
@@ -104,14 +109,14 @@ jobs:
           if-no-files-found: error
 
       - name: Export verified image
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.publish
         shell: bash
         run: |
           set -euo pipefail
           docker save "$LOCAL_IMAGE" | gzip > "${RUNNER_TEMP}/image.tar.gz"
 
       - name: Upload verified image
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.publish
         uses: actions/upload-artifact@v4
         with:
           name: engram-sm86-image
@@ -121,7 +126,7 @@ jobs:
 
   publish:
     name: Publish to GHCR
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.publish
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -145,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           docker load -i image.tar.gz
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/engram-3090"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/engram-engine"
           for tag in "sha-${GITHUB_SHA::12}" latest; do
             docker tag "$LOCAL_IMAGE" "${image}:${tag}"
             docker push "${image}:${tag}"
