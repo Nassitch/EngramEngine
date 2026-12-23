@@ -34,7 +34,7 @@ permissions:
 
 env:
   DOCKERFILE: deploy/docker/Dockerfile.sm86
-  LOCAL_IMAGE: engram-3090:ci
+  LOCAL_IMAGE: engram-engine:ci
   ARCHIVE: engram-linux-x86_64-sm86-cu128-static.tar.gz
 
 jobs:
@@ -150,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           docker load -i image.tar.gz
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/engram-3090"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/engram-engine"
           for tag in "sha-${GITHUB_SHA::12}" latest; do
             docker tag "$LOCAL_IMAGE" "${image}:${tag}"
             docker push "${image}:${tag}"

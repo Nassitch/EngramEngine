@@ -1,5 +1,5 @@
 # Self-contained RTX 30-series (sm_86) image: CUDA is linked statically, only the NVIDIA driver is needed.
-#   docker build -f deploy/docker/Dockerfile.sm86 -t engram-3090 .
+#   docker build -f deploy/docker/Dockerfile.sm86 -t engram-engine .
 #   docker build -f deploy/docker/Dockerfile.sm86 --target binary -o dist .
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS builder
 
