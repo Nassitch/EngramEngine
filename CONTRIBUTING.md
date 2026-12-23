@@ -65,13 +65,8 @@ When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROO
 ## Open PR & Land
 
 1. **Draft until hardware-proven:** Open bug-fix, kernel, and model PRs as `--draft` until real-hardware proofs are attached; mark **Ready for Review** once Steps 0–4 pass.
-2. **Sign the CLA:** Because Seppia is dual-licensed under the **Business Source License 1.1** ([LICENSE](LICENSE)) and paid Commercial Licenses, all external contributors must sign the [Sfumato AI Contributor License Agreement](CLA.md). Reply once to the CLA Assistant bot comment:
-   ```text
-   I have read the CLA Document and I hereby sign the CLA
-   ```
-   You only need to sign once; the CLA covers present and future contributions across `sfumato-ai` repositories.
-3. **Branch ownership:** Push all review fixes to your own branch. Maintainers do not push commits onto external forks uninvited.
-4. **How PRs land:** **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** scores every PR (`0–10`) across Gates 0–3 and routes PRs via its 4-outcome Escalation Matrix.
+2. **Branch ownership:** Push all review fixes to your own branch. Maintainers do not push commits onto external forks uninvited.
+3. **How PRs land:** **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** scores every PR (`0–10`) across Gates 0–3 and routes PRs via its 4-outcome Escalation Matrix.
 
 ## Required PR Shape
 

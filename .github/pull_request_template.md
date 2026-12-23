@@ -29,7 +29,6 @@ engram validate /path/to/MODEL --quant dense=int8,kv=k8v4 --compare-logits
 
 ## Pre-PR Checklist
 
-- [ ] Signed the [CLA](https://github.com/sfumato-ai/seppia/blob/main/CLA.md) (or ready to sign on the CLA bot comment)
 - [ ] `python3 scripts/perf_lint.py --strict` passes (`0` violations)
 - [ ] `python3 scripts/style_scan.py . --include-tests --strict` passes (`0` violations)
 - [ ] `python3 scripts/check_spills.py <build_dir> --strict-hot` passes (`0` hot spills — required for `.cu`/`.cuh` changes)
