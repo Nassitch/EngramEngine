@@ -16,7 +16,7 @@ RUN cmake --preset sm86 -DENGRAM_STATIC_CUDA=ON -DENGRAM_BUILD_TESTS=OFF \
     && strip build/sm86/engram
 
 FROM scratch AS binary
-COPY --from=builder /src/build/sm86/engram /src/LICENSE /src/THIRD_PARTY_NOTICES.txt /
+COPY --from=builder /src/build/sm86/engram /src/LICENSE /src/NOTICE /src/THIRD_PARTY_NOTICES.txt /
 
 FROM ubuntu:24.04 AS runtime
 
@@ -26,7 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin engram
 
 COPY --from=builder /src/build/sm86/engram /usr/local/bin/engram
-COPY --from=builder /src/LICENSE /src/THIRD_PARTY_NOTICES.txt /usr/share/doc/engram/
+COPY --from=builder /src/LICENSE /src/NOTICE /src/THIRD_PARTY_NOTICES.txt /usr/share/doc/engram/
 
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
 USER 10001:10001
