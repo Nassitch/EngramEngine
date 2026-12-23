@@ -20,7 +20,6 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 import check_spills  # noqa: E402
-import premerge_gate  # noqa: E402
 
 CPP_EXTS = frozenset({".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"})
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
@@ -248,10 +247,19 @@ def collect_source_markers(repo_root: Path, scopes: list[str]) -> dict[str, int]
     return counts
 
 
+def _ctest_cfg_flags(build_dir: Path) -> list[str]:
+    cache = build_dir / "CMakeCache.txt"
+    if cache.is_file() and re.search(r"^CMAKE_CONFIGURATION_TYPES:[^=]*=\S+", cache.read_text(errors="replace"), re.M):
+        return ["-C", "Release"]
+    if os.name == "nt" and (build_dir / "Release").is_dir():
+        return ["-C", "Release"]
+    return []
+
+
 def collect_ctest_tests(build_dir: Path | None, ctest_bin: str = "ctest") -> list[str] | None:
     if build_dir is None or not (build_dir / "CTestTestfile.cmake").is_file():
         return None
-    cmd = [ctest_bin, "--test-dir", str(build_dir), *premerge_gate._ctest_cfg_flags(build_dir), "-N"]
+    cmd = [ctest_bin, "--test-dir", str(build_dir), *_ctest_cfg_flags(build_dir), "-N"]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"ctest -N failed (rc={proc.returncode}): {proc.stderr.strip()}")
@@ -265,7 +273,7 @@ def collect_ctest_labels(build_dir: Path | None, ctest_bin: str = "ctest") -> di
         ctest_bin,
         "--test-dir",
         str(build_dir),
-        *premerge_gate._ctest_cfg_flags(build_dir),
+        *_ctest_cfg_flags(build_dir),
         "--show-only=json-v1",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

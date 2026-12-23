@@ -7,7 +7,7 @@
 3. **1-command `scripts/profile_nsys.sh`** — NVIDIA Nsight Systems timeline capture + plain-English summary tables + CUDA Graph & Sync Sanity Check.
 4. **1-command `scripts/profile_ncu.sh`** — NVIDIA Nsight Compute single-pass kernel roofline & warp-stall table.
 5. **Static `scripts/check_spills.py`** — Law 4 zero-spill gate via `cuobjdump --dump-resource-usage` + `--dump-sass` (`STACK`, `LOCAL`, `STL`, `LDL`).
-6. **`scripts/check_cuda_sanitizers.py` & `scripts/profile_mem.py`** — CTest-discovered CUDA `memcheck`/`synccheck`/`racecheck`/`initcheck` runner and Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup & `vram_balloon` stress caps.
+6. **`scripts/profile_mem.py`** — Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup & `vram_balloon` stress caps.
 
 ---
 
@@ -135,9 +135,9 @@ Mandatory before merging Qwen4 or kernel PRs:
 Wraps any GPU binary or benchmark with a single-pass `ncu` capture (`--target-processes all --graph-profiling node --replay-mode kernel` across 21 verified roofline, pipe-utilization, occupancy, register, and warp-stall metrics) and prints a plain-English summary table:
 
 ```bash
-# Profile a specific kernel regex inside an L0 test or benchmark
+# Profile a specific kernel regex
 scripts/profile_ncu.sh -o /mnt/stash4t/tmp/ncu_moe -k "moe_down|moe_up" -n 10 -s 2 -- \
-  ./build/sm89/test_kernels_moe_experts
+  ./build/sm89/engram bench /path/to/Inkling-2-Mini --suite smoke --tokens 16 --runs 1
 
 # Profile top kernels from a short bench run
 scripts/profile_ncu.sh -o /mnt/stash4t/tmp/ncu_decode -n 20 -- \
@@ -182,22 +182,11 @@ python3 scripts/check_spills.py build/dev --arch sm_120a --filter moe --all --js
 
 ---
 
-## 6. GPU Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`) & Memory Profiler (`scripts/profile_mem.py`)
-
-### CUDA Compute-Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`)
-
-Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, passes `--fast` to `sanitizer_fast`-labeled tests, and runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, and `racecheck` by default (`--full` adds `initcheck` and `--leak-check full`):
-
-```bash
-# Auto-detects build/sm89, build/sm86, build/dev, or build; or pass an explicit directory
-python3 scripts/check_cuda_sanitizers.py build/sm89
-python3 scripts/check_cuda_sanitizers.py --build build/dev --filter "moe|attn"
-python3 scripts/check_cuda_sanitizers.py --build build/sm89 --full
-```
+## 6. Memory Profiler (`scripts/profile_mem.py`)
 
 ### Host RAM, Disk I/O & VRAM Leak Scorecard (`scripts/profile_mem.py`)
 
-Linux `/proc` + cgroup v2 (`systemd-run`) + NVML profiler measuring wall time, peak RSS/PSS/PrivateDirty, swap, cgroup peak, major/minor page faults, disk read/write MB, syscall I/O, FDs/VMAs/threads/orphans, and baseline/peak/delta/leak GPU VRAM across repeated runs, with optional hard RAM (`--ram-cap`) and VRAM (`--vram-leave-mib` via `build/<preset>/vram_balloon`) caps:
+Linux `/proc` + cgroup v2 (`systemd-run`) + NVML profiler measuring wall time, peak RSS/PSS/PrivateDirty, swap, cgroup peak, major/minor page faults, disk read/write MB, syscall I/O, FDs/VMAs/threads/orphans, and baseline/peak/delta/leak GPU VRAM across repeated runs, with optional hard RAM (`--ram-cap`) and VRAM (`--vram-leave-mib` via `build/<preset>/vram_balloon`, built with `-DENGRAM_BUILD_TOOLS=ON`) caps:
 
 ```bash
 # Cold + warm repeat profile with strict 0 MiB VRAM leak and 0 MB swap gates

@@ -85,7 +85,7 @@ Every seam is one NVCC-free header in `include/engram/` (with kernel-safe POD he
   - `__device__ static void load_aux_scales(const void* aux_blk, int n_half, int lane, float& r0, float& r1);`
   - `__device__ static void load_aux_frag(const void* aux_blk, int n_half, int k_slice, int lane, uint32_t (&b_frag)[2]);` (expands 1-bit signs to `±1.0` BF16 for `m16n8k16`, guarded by `if constexpr (Codec::k_aux_block_bytes > 0)`)
   - `__device__ static void load_v_frag(const void* v_blk, int d_slice, int k_slice, int lane, uint32_t (&b_frag)[2]);`
-- **Add a new format:** Edit `include/engram/kv.h`, add the codec/kernels in `src/kernels/attn/`, register in `src/kernels/attn/dispatch.cpp`, and add an L0 test in `tests/l0/`. **0 files outside Seam 2.**
+- **Add a new format:** Edit `include/engram/kv.h`, add the codec/kernels in `src/kernels/attn/`, and register in `src/kernels/attn/dispatch.cpp`. **0 files outside Seam 2.**
 
 ### 5.3 KV Storage Tier (`include/engram/tier.h`, `engram::tier`)
 - **Contract:** `Store` (`kind`, `find_prefix`, `meta` returning `std::shared_ptr<const Meta>`, `park`/`restore` taking `std::span<const ConstDeviceSpan>`/`std::span<const DeviceSpan>` with span validation, `cudaStreamWaitEvent` on `restore()`, `restore_bytes()` CPU-read event sync, and full-entry strict-prefix superseding, `park_bytes`/`restore_bytes`, `remove`, `clear`, `stats` thread-safe), `Fingerprint` (serialized field-by-field), `Settings`, `tier::make()` (returns `nullptr` if both host and disk are disabled).
@@ -121,13 +121,9 @@ Every seam is one NVCC-free header in `include/engram/` (with kernel-safe POD he
 
 ---
 
-## 6. Glossary & Testing Contract
+## 6. Glossary & Verification
 
 - **Glossary:** `visit` (1 of 48 logical layer passes), `prefill`, `decode`, `propose`/`verify`/`advance`, `checkpoint`, `park`/`restore`, `quantize`/`dequantize`, `ablate`/`steer`, `preset`, `path`, `precision`, `max_ctx_tokens`.
 - **Web UI embedding:** `web/index.html` is converted at build time via `${CMAKE_COMMAND} -P` (`add_custom_command` attached to `engram_serve`'s `SOURCES`) into `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` (zero Python/xxd dependency; Ninja-parallel safe).
-- **Testing tiers** (see [docs/MODULES.md](docs/MODULES.md) §4 — **41 `cpu` / 25 `l0` / 7 `l1` = 73 tests**):
-  - **CPU (`ctest -L cpu`, 38 pure CPU-only + 3 CUDA-enabled):** zero CUDA in `--preset cpu-tests`, runs on Linux & Windows MSVC plus `cpu-asan` / `cpu-tsan`.
-  - **L0 (`ctest -L l0`, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU <2 GB synthetic, FP64 CPU oracles (`-fno-fast-math -ffp-contract=off` scoped to oracle TUs) + bit-lock hashes per `gpu::Precision`, plus `scripts/check_cuda_sanitizers.py`.
-  - **L1 (`ctest -L l1`, 7 tests, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU + model weights, teacher-forced parity + **eager vs CUDA-graph bit-identity** (`Options::use_cuda_graphs`).
-  - **L2 (`engram validate` & `engram ppl`):** full-model golden KL/top-1 + greedy + long-path gap check via `src/engine/validate.{h,cpp}` and exact teacher-forced cross-entropy NLL/perplexity via `src/cli/ppl.cpp`.
-  - **Static Gates (`scripts/perf_lint.py --strict`, `scripts/style_scan.py . --include-tests --strict`, `scripts/check_spills.py <build_dir> --strict-hot`):** zero baseline debt across `src/` & `include/`.
+- **Full-model checks (`engram validate` & `engram ppl`):** full-model golden KL/top-1 + greedy + long-path gap check via `src/engine/validate.{h,cpp}` and exact teacher-forced cross-entropy NLL/perplexity via `src/cli/ppl.cpp`.
+- **Static Gates (`scripts/perf_lint.py --strict`, `scripts/style_scan.py . --strict`, `scripts/check_spills.py <build_dir> --strict-hot`):** zero baseline debt across `src/` & `include/`.

@@ -271,7 +271,7 @@ struct BenchFlags {
 
 struct ValidateFlags {
     EngineFlags engine;
-    std::string golden = "tests/golden/model";
+    std::string golden = "golden/model";
     std::string cases_filter;
     std::string prompts_path;
     std::string record_logits_path;

@@ -384,7 +384,7 @@ Accepts all [Engine](#2-engine--model-loading-flags) flags plus the options belo
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--golden DIR` | — | `tests/golden/model` | Golden reference directory containing `manifest.json` |
+| `--golden DIR` | — | `golden/model` | Golden reference directory containing `manifest.json` |
 | `--cases SUBSTR` | — | — | Comma-separated case name substring filter |
 | `--prompts FILE` | — | — | JSON prompt suite for `--record-logits` or `--gen-tokens` |
 | `--record-logits PATH` | — | — | Record full-vocab reference logits to `PATH` (requires `--prompts`) |
