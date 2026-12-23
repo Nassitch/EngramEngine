@@ -1,0 +1,371 @@
+#include "core/os.h"
+#include "models/common/registry.h"
+
+#include "core/check.h"
+#include "core/checkpoint.h"
+#include "core/gguf.h"
+#include "core/parse.h"
+#include "models/common/footprint.h"
+#include "models/common/probe.h"
+#include "models/deepseek/probe.h"
+#include "models/inkling2/probe.h"
+#include "models/muse_glimmer/probe.h"
+#include "models/nemochonk/probe.h"
+#include "models/qwen35/probe.h"
+#include "models/qwen4/probe.h"
+#include "text/chat.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace engram::models {
+namespace {
+
+void standard_transformer_json(const JsonProbeView& view, ModelConfig& cfg) {
+    finalize_standard_transformer(&view, cfg);
+}
+
+void standard_transformer_gguf(const gguf::File&, std::string_view, ModelConfig& cfg) {
+    finalize_standard_transformer(nullptr, cfg);
+}
+
+std::string resolve_json_arch(const nlohmann::json& root, const nlohmann::json& text) {
+    std::string arch_str;
+    if (auto it = root.find("model_type"); it != root.end() && it->is_string()) {
+        arch_str = it->get<std::string>();
+    }
+    if (probe_family(arch_str) == nullptr) {
+        if (auto it = text.find("model_type"); it != text.end() && it->is_string()) {
+            const std::string sub = it->get<std::string>();
+            if (probe_family(sub) != nullptr) arch_str = sub;
+        }
+    }
+    if (probe_family(arch_str) == nullptr) {
+        if (auto it = root.find("architectures");
+            it != root.end() && it->is_array() && !it->empty() && (*it)[0].is_string()) {
+            arch_str = (*it)[0].get<std::string>();
+        }
+    }
+    return arch_str;
+}
+
+void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
+    const nlohmann::json& text =
+        (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"] : root;
+    const JsonProbeView view{root, text};
+
+    out.arch_name = resolve_json_arch(root, text);
+    const Family* fam = probe_family(out.arch_name);
+    if (fam == nullptr) {
+        for (const Family& cand : families()) {
+            if (cand.matches_json != nullptr && cand.matches_json(view)) {
+                fam = &cand;
+                if (out.arch_name.empty()) out.arch_name = std::string(cand.name);
+                break;
+            }
+        }
+    }
+    out.family = fam != nullptr ? fam->id : ArchFamily::unknown;
+
+    ModelConfig cfg = (fam != nullptr && fam->default_config != nullptr) ? fam->default_config() : ModelConfig{};
+    parse_common_json(view, cfg);
+    if (fam == nullptr) {
+        finalize_standard_transformer(&view, cfg);
+    } else if (fam->parse_json != nullptr) {
+        fam->parse_json(view, cfg);
+    }
+    out.config = cfg;
+}
+
+void parse_gguf_config(const gguf::File& file, DetectedModel& out) {
+    const std::string arch(file.kv_string("general.architecture").value_or(""));
+    out.arch_name = arch;
+    const Family* fam = probe_family(arch);
+    out.family = fam != nullptr ? fam->id : ArchFamily::unknown;
+
+    ModelConfig cfg = (fam != nullptr && fam->default_config != nullptr) ? fam->default_config() : ModelConfig{};
+    const std::string pfx = arch.empty() ? std::string() : arch + ".";
+    parse_common_gguf(file, pfx, cfg);
+    if (fam == nullptr) {
+        finalize_standard_transformer(nullptr, cfg);
+    } else if (fam->parse_gguf != nullptr) {
+        fam->parse_gguf(file, pfx, cfg);
+    }
+    out.config = cfg;
+}
+
+std::vector<text::ChatDialect> registered_dialects(ArchFamily preferred) {
+    std::vector<text::ChatDialect> out;
+    if (const Family* fam = find_family(preferred); fam != nullptr && fam->chat_dialect != nullptr) {
+        out.push_back(fam->chat_dialect());
+    }
+    for (const Family& fam : families()) {
+        if (fam.id == preferred || fam.chat_dialect == nullptr) continue;
+        out.push_back(fam.chat_dialect());
+    }
+    return out;
+}
+
+struct RegistryState {
+    std::mutex mu;
+    std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
+};
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::muse_glimmer));
+
+int sidecar_drafter_rank(const std::filesystem::path& path) {
+    const std::string lower = parse::ascii_lower(os::path_utf8(path.filename()));
+    if (lower.find("bf16") != std::string::npos) return 0;
+    if (lower.find("f16") != std::string::npos) return 1;
+    if (lower.find("q8_0") != std::string::npos) return 2;
+    if (lower.find("f32") != std::string::npos) return 3;
+    return 4;
+}
+
+std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
+    const std::filesystem::path& root, const std::filesystem::path& model_file,
+    const Family& family) {
+    namespace fs = std::filesystem;
+    if (root.empty()) return std::nullopt;
+    std::error_code dir_ec;
+    if (!fs::is_directory(root, dir_ec) || dir_ec) return std::nullopt;
+
+    std::vector<fs::path> matches;
+    for (fs::directory_iterator it(root, dir_ec), end; !dir_ec && it != end; it.increment(dir_ec)) {
+        std::error_code entry_ec;
+        const bool is_file = it->is_regular_file(entry_ec) && !entry_ec;
+        entry_ec.clear();
+        const bool is_dir = !is_file && it->is_directory(entry_ec) && !entry_ec;
+        if (!is_file && !is_dir) continue;
+
+        const fs::path candidate = it->path();
+        if (!model_file.empty() && is_file) {
+            std::error_code eq_ec;
+            if (candidate == model_file || (fs::equivalent(candidate, model_file, eq_ec) && !eq_ec)) {
+                continue;
+            }
+        }
+        const std::string name = parse::ascii_lower(os::path_utf8(candidate.filename()));
+        if (is_file ? checkpoint::is_mtp_sidecar_gguf(name) : (name == "mtp")) {
+            matches.push_back(candidate);
+        }
+    }
+
+    std::sort(matches.begin(), matches.end(), [](const fs::path& a, const fs::path& b) {
+        const int rank_a = sidecar_drafter_rank(a);
+        const int rank_b = sidecar_drafter_rank(b);
+        return rank_a != rank_b ? (rank_a < rank_b)
+                                : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+    });
+    for (const fs::path& candidate : matches) {
+        const draft::Kind kind = family.drafter_for_path(candidate);
+        if (kind != draft::Kind::none && kind != draft::Kind::dflash2) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+RegistryState& registry_state() {
+    static RegistryState state;
+    return state;
+}
+
+}
+
+std::span<const Family> families() noexcept {
+    static const Family k_families[] = {
+        inkling2::family(),
+        qwen4::family(),
+        qwen35::family(),
+        Family{
+            .id = ArchFamily::qwen3,
+            .name = "qwen3",
+            .matches_arch = +[](std::string_view s) noexcept { return s.find("qwen3") != std::string_view::npos; },
+            .default_config = nullptr,
+            .parse_json = &standard_transformer_json,
+            .parse_gguf = &standard_transformer_gguf,
+        },
+        Family{
+            .id = ArchFamily::llama,
+            .name = "llama",
+            .matches_arch = +[](std::string_view s) noexcept { return s.find("llama") != std::string_view::npos; },
+            .default_config = nullptr,
+            .parse_json = &standard_transformer_json,
+            .parse_gguf = &standard_transformer_gguf,
+        },
+        Family{
+            .id = ArchFamily::gemma,
+            .name = "gemma",
+            .matches_arch = +[](std::string_view s) noexcept { return s.find("gemma") != std::string_view::npos; },
+            .default_config = nullptr,
+            .parse_json = &standard_transformer_json,
+            .parse_gguf = &standard_transformer_gguf,
+        },
+        deepseek::family(),
+        nemochonk::family(),
+        muse_glimmer::family(),
+    };
+    return k_families;
+}
+
+const Family* find_family(ArchFamily id) noexcept {
+    for (const Family& fam : families()) {
+        if (fam.id == id) return &fam;
+    }
+    return nullptr;
+}
+
+const Family* probe_family(std::string_view arch_name) noexcept {
+    if (arch_name.empty()) return nullptr;
+    const std::string low = parse::ascii_lower(arch_name);
+    for (const Family& fam : families()) {
+        if (fam.matches_arch != nullptr && fam.matches_arch(low)) return &fam;
+    }
+    return nullptr;
+}
+
+ArchFamily classify_arch(std::string_view name) noexcept {
+    const Family* fam = probe_family(name);
+    return fam != nullptr ? fam->id : ArchFamily::unknown;
+}
+
+DetectedModel detect_model(const std::filesystem::path& model_path) {
+    DetectedModel out{};
+    if (model_path.empty()) {
+        throw std::invalid_argument("models::detect_model: empty model_path");
+    }
+
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        parse_gguf_config(*pg, out);
+        return out;
+    }
+
+    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+        nlohmann::json j = nlohmann::json::parse(*cfg_text);
+        parse_json_config(j, out);
+        return out;
+    }
+
+    if (const auto params_text = checkpoint::read_optional_meta_text(resolved, "params.json")) {
+        nlohmann::json j = nlohmann::json::parse(*params_text);
+        parse_json_config(j, out);
+        return out;
+    }
+
+    if (const Family* def = find_family(ArchFamily::inkling2)) {
+        out.family = def->id;
+        out.arch_name = std::string(def->name);
+        if (def->default_config != nullptr) out.config = def->default_config();
+    }
+    return out;
+}
+
+std::optional<std::filesystem::path> discover_sidecar_drafter(
+    ArchFamily family, const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    const Family* fam = find_family(family);
+    if (fam == nullptr || fam->drafter_for_path == nullptr) return std::nullopt;
+
+    fs::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path abs = fs::weakly_canonical(resolved, ec);
+    if (ec || abs.empty()) {
+        ec.clear();
+        abs = fs::absolute(resolved, ec).lexically_normal();
+    }
+    const bool is_file = fs::is_regular_file(abs, ec);
+    ec.clear();
+    const fs::path model_file = is_file ? abs : fs::path{};
+    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
+    ec.clear();
+    if (dir.empty()) dir = fs::current_path(ec);
+    if (dir.empty()) return std::nullopt;
+
+    if (auto found = scan_sidecar_drafter_dir(dir, model_file, *fam)) return found;
+    if (dir.has_parent_path() && dir.parent_path() != dir) {
+        if (auto found = scan_sidecar_drafter_dir(dir.parent_path(), model_file, *fam)) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = detected.config;
+    if (const Family* fam = find_family(detected.family);
+        fam != nullptr && fam->probe_footprint != nullptr) {
+        return fam->probe_footprint(eff);
+    }
+    return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
+                                    eff.vision_path, eff.ple_path, eff.drafter_path,
+                                    eff.has_drafter, eff.use_pruned_unembed);
+}
+
+text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    ArchFamily preferred = ArchFamily::unknown;
+    try {
+        preferred = detect_model(resolved).family;
+    } catch (...) {
+    }
+    const std::vector<text::ChatDialect> dialects = registered_dialects(preferred);
+    return text::ChatFormat::load(resolved, dialects);
+}
+
+void register_factory(ArchFamily family, RuntimeFactory factory) {
+    const auto idx = static_cast<std::size_t>(family);
+    auto& st = registry_state();
+    ENGRAM_CHECK(idx < st.factories.size(), "models::register_factory: family index out of range");
+    std::lock_guard lock(st.mu);
+    st.factories[idx] = factory;
+}
+
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
+    const Family* fam = find_family(family);
+    if (fam == nullptr || fam->caps.supports_peer_vram_experts) return;
+    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+        if (lp.peer_vram_slots > 0) {
+            throw std::invalid_argument(
+                "models::validate_family_plan: family '" + std::string(fam->name) +
+                "' does not support peer GPU expert placement (layer " +
+                std::to_string(lp.layer) + " requested peer_vram_slots=" +
+                std::to_string(lp.peer_vram_slots) + ")");
+        }
+    }
+}
+
+std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+    const DetectedModel detected = detect_model(cfg.model_path);
+    RuntimeFactory fn = nullptr;
+    {
+        const auto idx = static_cast<std::size_t>(detected.family);
+        auto& st = registry_state();
+        std::lock_guard lock(st.mu);
+        if (idx < st.factories.size()) fn = st.factories[idx];
+    }
+    if (fn == nullptr) {
+        const std::string label =
+            detected.arch_name.empty() ? std::string(name_of(detected.family)) : detected.arch_name;
+        throw std::runtime_error("models::open_model: unsupported model architecture '" + label + "'");
+    }
+    RuntimeConfig effective = cfg;
+    if (effective.model.hidden == 0) effective.model = detected.config;
+    validate_family_plan(detected.family, effective.memory_plan);
+    return fn(effective, std::move(edit_plan));
+}
+
+}

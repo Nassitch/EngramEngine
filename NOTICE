@@ -1,0 +1,29 @@
+Engram Engine
+https://github.com/Nassitch/EngramEngine
+
+Engram Engine is a modified version of Seppia.
+
+Original work:
+  Seppia, Copyright (c) 2026 ScrapeGraphAI Inc. (d/b/a Sfumato AI)
+  https://github.com/sfumato-ai/seppia
+
+Modifications:
+  Copyright (c) 2026 Nassitch
+
+Both the original work and the modifications are distributed under the
+Business Source License 1.1. The full terms, including the Additional Use
+Grant, the Change Date and the Change License, are in the LICENSE file, which
+is reproduced unchanged from Seppia. ScrapeGraphAI Inc. remains the Licensor
+of Seppia, and commercial licenses for Seppia are issued only by them.
+
+Main changes from Seppia:
+  - project, command, environment variables and metrics renamed to Engram;
+  - rtr MoE expert format for NemoChonk;
+  - additional kernels for IQ GGUF experts and non-gated MoE experts;
+  - self-contained RTX 30-series build and its GitHub Actions workflow.
+
+Engram Engine is an independent project. It is not affiliated with, sponsored
+by or endorsed by ScrapeGraphAI Inc. "Seppia" and "Sfumato AI" are used here
+only to identify the origin of the software.
+
+Third-party components are listed in THIRD_PARTY_NOTICES.txt.

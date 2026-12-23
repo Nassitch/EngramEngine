@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: engram
+  labels:
+    app.kubernetes.io/name: engram
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: engram
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      authorization:
+        type: Bearer
+        credentials:
+          name: engram-secrets
+          key: admin-api-key
