@@ -256,7 +256,7 @@ constexpr FormatSpec dense_spec(DenseFormat fmt) noexcept {
         case DenseFormat::q4_0:          return {32,  1,   18,  false, false, false, 288};
         case DenseFormat::q5_0:          return {32,  1,   22,  false, false, false, 352};
         case DenseFormat::q8_0:          return {32,  1,   34,  false, false, false, 544};
-        case DenseFormat::q2_k:          return {256, 1,   84,  false, false, false, 0};
+        case DenseFormat::q2_k:          return {256, 1,   84,  false, false, false, 224};
         case DenseFormat::q3_k:          return {256, 1,   110, false, false, false, 256};
         case DenseFormat::q4_k:          return {256, 1,   144, false, true,  false, 320};
         case DenseFormat::q5_k:          return {256, 1,   176, false, true,  false, 384};
@@ -271,12 +271,12 @@ constexpr FormatSpec dense_spec(DenseFormat fmt) noexcept {
         case DenseFormat::fp8_block:     return {128, 128, 128, true,  false, true,  0};
         case DenseFormat::q4_1:          return {32,  1,   20,  false, true,  false, 0};
         case DenseFormat::q5_1:          return {32,  1,   24,  false, true,  false, 0};
-        case DenseFormat::q2_0:          return {64,  1,   18,  false, false, false, 0};
-        case DenseFormat::iq1_s:         return {256, 1,   50,  false, true,  false, 0};
-        case DenseFormat::iq1_m:         return {256, 1,   56,  false, false, false, 0};
-        case DenseFormat::iq2_xxs:       return {256, 1,   66,  false, false, false, 0};
-        case DenseFormat::iq2_xs:        return {256, 1,   74,  false, false, false, 0};
-        case DenseFormat::iq2_s:         return {256, 1,   82,  false, false, false, 0};
+        case DenseFormat::q2_0:          return {64,  1,   18,  false, false, false, 160};
+        case DenseFormat::iq1_s:         return {256, 1,   50,  false, true,  false, 192};
+        case DenseFormat::iq1_m:         return {256, 1,   56,  false, false, false, 192};
+        case DenseFormat::iq2_xxs:       return {256, 1,   66,  false, false, false, 192};
+        case DenseFormat::iq2_xs:        return {256, 1,   74,  false, false, false, 192};
+        case DenseFormat::iq2_s:         return {256, 1,   82,  false, false, false, 192};
         case DenseFormat::iq3_xxs:       return {256, 1,   98,  false, false, false, 256};
         case DenseFormat::iq3_s:         return {256, 1,   110, false, false, false, 288};
     }

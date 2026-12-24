@@ -149,24 +149,7 @@ __device__ __forceinline__ void quant_q4_lane_pair(const float (&v_lo)[4], const
     q_pack = pack;
 }
 
-template <weights::DenseFormat Fmt>
-__device__ __forceinline__ void decode_s8tc_word4(uint32_t word, float dw, float dm, bool hi_half,
-                                                  float (&out)[4]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
-            const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-            out[j] = (hi_half ? dm : dw) * static_cast<float>(b);
-        } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                             Fmt == weights::DenseFormat::q5_k) {
-            const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
-            out[j] = fmaf(dw, static_cast<float>(b), -dm);
-        } else {
-            const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-            out[j] = dw * static_cast<float>(b);
-        }
-    }
-}
+using engram::kernels::dense::detail::decode_s8tc_word4;
 
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(128)

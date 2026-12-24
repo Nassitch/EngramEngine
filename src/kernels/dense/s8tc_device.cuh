@@ -179,6 +179,51 @@ struct RawTile<weights::DenseFormat::iq3_s> {
     float d1;
 };
 
+template <>
+struct RawTile<weights::DenseFormat::q2_0> {
+    uint32_t ql;
+    __half d0;
+    __half d1;
+};
+
+template <>
+struct RawTile<weights::DenseFormat::q2_k> {
+    uint32_t ql;
+    uint32_t sc;
+    __half2 dm0;
+    __half2 dm1;
+};
+
+struct RawTileIQ1 {
+    uint32_t ql;
+    uint32_t m0;
+    uint32_t m1;
+    int gth;
+};
+
+template <>
+struct RawTile<weights::DenseFormat::iq1_s> : RawTileIQ1 {};
+
+template <>
+struct RawTile<weights::DenseFormat::iq1_m> : RawTileIQ1 {};
+
+struct RawTileIQ2 {
+    uint32_t idx;
+    uint32_t signs;
+    uint32_t m0;
+    uint32_t m1;
+    int gth;
+};
+
+template <>
+struct RawTile<weights::DenseFormat::iq2_xxs> : RawTileIQ2 {};
+
+template <>
+struct RawTile<weights::DenseFormat::iq2_xs> : RawTileIQ2 {};
+
+template <>
+struct RawTile<weights::DenseFormat::iq2_s> : RawTileIQ2 {};
+
 template <weights::DenseFormat Fmt, l2::Evict Evict>
 __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ tile_ptr, int lane,
                                                        int gid, uint64_t wpol) {
@@ -245,6 +290,31 @@ __device__ __forceinline__ RawTile<Fmt> fetch_raw_tile(const void* __restrict__ 
                       (static_cast<uint32_t>(__ldg(&t->qh[lane])) << 16);
         rt.d0 = __ldg(&t->d[gid]);
         rt.d1 = __ldg(&t->d[gid + 8]);
+    } else if constexpr (Fmt == weights::DenseFormat::q2_0) {
+        const auto* t = static_cast<const S8tcTileQ2_0*>(tile_ptr);
+        rt.ql = ld_s8tc_u32<Evict>(&t->ql[lane], wpol);
+        rt.d0 = __ldg(&t->d[gid]);
+        rt.d1 = __ldg(&t->d[gid + 8]);
+    } else if constexpr (Fmt == weights::DenseFormat::q2_k) {
+        const auto* t = static_cast<const S8tcTileQ2_K*>(tile_ptr);
+        rt.ql = ld_s8tc_u32<Evict>(&t->ql[lane], wpol);
+        rt.sc = static_cast<uint32_t>(__ldg(&t->sc[gid])) |
+                (static_cast<uint32_t>(__ldg(&t->sc[gid + 8])) << 16);
+        rt.dm0 = __ldg(&t->dm[gid]);
+        rt.dm1 = __ldg(&t->dm[gid + 8]);
+    } else if constexpr (is_s8tc_iq1(Fmt)) {
+        const auto* t = static_cast<const S8tcTileIQ1*>(tile_ptr);
+        rt.ql = ld_s8tc_u32<Evict>(&t->ql[lane], wpol);
+        rt.m0 = __ldg(&t->meta[gid]);
+        rt.m1 = __ldg(&t->meta[gid + 8]);
+        rt.gth = lane & 3;
+    } else if constexpr (is_s8tc_iq2(Fmt)) {
+        const auto* t = static_cast<const S8tcTileIQ2*>(tile_ptr);
+        rt.idx = ld_s8tc_u32<Evict>(&t->idx[lane >> 1], wpol);
+        rt.signs = static_cast<uint32_t>(ld_s8tc_u16<Evict>(&t->signs[lane], wpol));
+        rt.m0 = __ldg(&t->meta[gid]);
+        rt.m1 = __ldg(&t->meta[gid + 8]);
+        rt.gth = lane & 3;
     }
     return rt;
 }
@@ -283,10 +353,10 @@ __device__ __forceinline__ void dp4a_q8_tile_step_m1(const RawTile<weights::Dens
     acc1 = fmaf(__half2float(rt.d1) * dsx, static_cast<float>(s1), acc1);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::DenseFormat Fmt, class Grid = S8tcGridGlobal<Fmt>>
 __device__ __forceinline__ void unpack_raw_tile(const RawTile<Fmt>& rt, uint32_t& a0, uint32_t& a1,
                                                 uint32_t& a2, uint32_t& a3, float& dw0, float& dm0,
-                                                float& dw1, float& dm1) {
+                                                float& dw1, float& dm1, const Grid& grid = {}) {
     a0 = 0u;
     a1 = 0u;
     a2 = 0u;
@@ -401,23 +471,54 @@ __device__ __forceinline__ void unpack_raw_tile(const RawTile<Fmt>& rt, uint32_t
         dw0 = rt.d0;
         dw1 = rt.d1;
     } else if constexpr (Fmt == weights::DenseFormat::iq3_xxs) {
-        unpack_iq3_xxs_4(rt.ql, rt.signs, a0, a1, a2, a3);
+        unpack_iq3_xxs_4(rt.ql, rt.signs, a0, a1, a2, a3, grid);
         dw0 = rt.d0;
         dw1 = rt.d1;
     } else if constexpr (Fmt == weights::DenseFormat::iq3_s) {
         unpack_iq3_s_4(rt.ql, static_cast<uint16_t>(rt.signs_qh),
-                       static_cast<uint8_t>(rt.signs_qh >> 16), a0, a1, a2, a3);
+                       static_cast<uint8_t>(rt.signs_qh >> 16), a0, a1, a2, a3, grid);
         dw0 = rt.d0;
         dw1 = rt.d1;
+    } else if constexpr (Fmt == weights::DenseFormat::q2_0) {
+        unpack_q2_0_4(rt.ql, a0, a1, a2, a3);
+        dw0 = __half2float(rt.d0);
+        dw1 = __half2float(rt.d1);
+    } else if constexpr (Fmt == weights::DenseFormat::q2_k) {
+        unpack_q2_k_4(rt.ql, rt.sc & 0xFFFFu, rt.sc >> 16, a0, a1, a2, a3);
+        const float2 f0 = __half22float2(rt.dm0);
+        const float2 f1 = __half22float2(rt.dm1);
+        dw0 = f0.x;
+        dm0 = f0.y;
+        dw1 = f1.x;
+        dm1 = f1.y;
+    } else if constexpr (is_s8tc_iq1(Fmt)) {
+        unpack_iq1_4(rt.ql, rt.m0, rt.m1, rt.gth, a0, a1, a2, a3);
+        unpack_iq_meta_scales(rt.m0, dw0, dm0);
+        unpack_iq_meta_scales(rt.m1, dw1, dm1);
+    } else if constexpr (is_s8tc_iq2(Fmt)) {
+        unpack_iq2_4<Fmt>(rt.idx, rt.signs, rt.m0, rt.m1, rt.gth, a0, a1, a2, a3, grid);
+        unpack_iq_meta_scales(rt.m0, dw0, dm0);
+        unpack_iq_meta_scales(rt.m1, dw1, dm1);
     }
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1 = false, bool UseDp4aM1 = false>
+__device__ __forceinline__ void mma_q2k_scale_min(int32_t (&s)[4], int32_t (&h)[4], uint32_t a0,
+                                                  uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1) {
+    const uint32_t mag[4] = {q2k_mag(a0), q2k_mag(a1), q2k_mag(a2), q2k_mag(a3)};
+    const uint32_t mins[4] = {q2k_min(a0) * 0x01010101u, q2k_min(a1) * 0x01010101u,
+                              q2k_min(a2) * 0x01010101u, q2k_min(a3) * 0x01010101u};
+    mma_m16n8k32_s8(s, mag, b0, b1);
+    mma_m16n8k32_s8(h, mins, b0, b1);
+}
+
+template <weights::DenseFormat Fmt, int BT, bool IsM1 = false, bool UseDp4aM1 = false,
+          class Grid = S8tcGridGlobal<Fmt>>
 __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
                                                   const int32_t* __restrict__ q8_qs,
                                                   const float2* __restrict__ q8_ds, int nblocks,
                                                   int blk, int loc_m, int gid, int gth,
-                                                  float (&acc)[BT][4]) {
+                                                  float (&acc)[BT][4], const Grid& grid = {}) {
     if constexpr (IsM1 && BT == 1 && UseDp4aM1 && m1_use_dp4a(Fmt)) {
         (void)nblocks;
         (void)loc_m;
@@ -427,7 +528,7 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
     }
     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
     float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
-    unpack_raw_tile<Fmt>(rt, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+    unpack_raw_tile<Fmt>(rt, a0, a1, a2, a3, dw0, dm0, dw1, dm1, grid);
 
 #pragma unroll
     for (int bt = 0; bt < BT; ++bt) {
@@ -477,7 +578,17 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
             }
         }
 
-        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+        if constexpr (Fmt == weights::DenseFormat::q2_k) {
+            int32_t s[4] = {0, 0, 0, 0};
+            int32_t h[4] = {0, 0, 0, 0};
+            mma_q2k_scale_min(s, h, a0, a1, a2, a3, b0, b1);
+            acc[bt][0] = fmaf(ds0.x, fmaf(dw0, static_cast<float>(s[0]), -dm0 * static_cast<float>(h[0])), acc[bt][0]);
+            acc[bt][2] = fmaf(ds0.x, fmaf(dw1, static_cast<float>(s[2]), -dm1 * static_cast<float>(h[2])), acc[bt][2]);
+            if constexpr (!IsM1) {
+                acc[bt][1] = fmaf(ds1.x, fmaf(dw0, static_cast<float>(s[1]), -dm0 * static_cast<float>(h[1])), acc[bt][1]);
+                acc[bt][3] = fmaf(ds1.x, fmaf(dw1, static_cast<float>(s[3]), -dm1 * static_cast<float>(h[3])), acc[bt][3]);
+            }
+        } else if constexpr (s8tc_scales_per_16(Fmt)) {
             int32_t s[4] = {0, 0, 0, 0};
             const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
             mma_m16n8k32_s8(s, a_lo, b0, 0u);
@@ -544,9 +655,7 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
     const int32_t* __restrict__ q8_qs_sub, const float2* __restrict__ q8_ds_sub, int loc_m,
     float (&acc)[BT][4]) {
     constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
-    constexpr bool k_iq3 =
-        (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
-    if constexpr (k_iq3) {
+    if constexpr (s8tc_uses_grid(Fmt)) {
         pdl_wait();
 #pragma unroll 1
         for (int blk = 0; blk < n_blks; ++blk) {
@@ -644,6 +753,13 @@ inline void dispatch_s8tc_fmt(weights::DenseFormat fmt, const char* msg, Fn&& fn
         case F::iq4_xs:  fn(std::integral_constant<F, F::iq4_xs>{}); break;
         case F::iq3_xxs: fn(std::integral_constant<F, F::iq3_xxs>{}); break;
         case F::iq3_s:   fn(std::integral_constant<F, F::iq3_s>{}); break;
+        case F::q2_0:    fn(std::integral_constant<F, F::q2_0>{}); break;
+        case F::q2_k:    fn(std::integral_constant<F, F::q2_k>{}); break;
+        case F::iq1_s:   fn(std::integral_constant<F, F::iq1_s>{}); break;
+        case F::iq1_m:   fn(std::integral_constant<F, F::iq1_m>{}); break;
+        case F::iq2_xxs: fn(std::integral_constant<F, F::iq2_xxs>{}); break;
+        case F::iq2_xs:  fn(std::integral_constant<F, F::iq2_xs>{}); break;
+        case F::iq2_s:   fn(std::integral_constant<F, F::iq2_s>{}); break;
         default: ENGRAM_CHECK(false, msg);
     }
 }

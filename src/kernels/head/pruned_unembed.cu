@@ -376,11 +376,19 @@ __device__ __forceinline__ void decode_s8tc_4(const void* __restrict__ tile_ptr,
         word = static_cast<uint32_t>(
             iq4nl_decode4_nibbles((hi16 ? (ql >> 4) : ql) & 0x0F0F0F0Fu));
         dw = __ldg(&t->d[r_in_tile]);
+    } else if constexpr (Fmt == weights::DenseFormat::q2_k) {
+        const auto* t = static_cast<const dense::detail::S8tcTileQ2_K*>(tile_ptr);
+        const int shift = is_hi_row * 4 + hi16 * 2;
+        const uint32_t sc = static_cast<uint32_t>(__ldg(&t->sc[r_in_tile])) >> (hi16 * 8);
+        word = (__ldg(&t->ql[lane]) >> shift) & 0x03030303u;
+        const float2 f = __half22float2(__ldg(&t->dm[r_in_tile]));
+        dw = f.x * static_cast<float>(sc & 0x0Fu);
+        dm = f.y * static_cast<float>((sc >> 4) & 0x0Fu);
     }
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::q5_k) {
+        if constexpr (Fmt == weights::DenseFormat::q2_k || Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::q5_k) {
             const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
             out[j] = fmaf(dw, static_cast<float>(b), -dm);
         } else {
@@ -3345,6 +3353,7 @@ void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
             case F::q4_0: fn(std::integral_constant<F, F::q4_0>{}, LTag{}); return;
             case F::q5_0: fn(std::integral_constant<F, F::q5_0>{}, LTag{}); return;
             case F::q8_0: fn(std::integral_constant<F, F::q8_0>{}, LTag{}); return;
+            case F::q2_k: fn(std::integral_constant<F, F::q2_k>{}, LTag{}); return;
             case F::q3_k: fn(std::integral_constant<F, F::q3_k>{}, LTag{}); return;
             case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}, LTag{}); return;
             case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}, LTag{}); return;

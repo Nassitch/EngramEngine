@@ -181,8 +181,7 @@ s8tc_gated_mix_split_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* 
         const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp, lane, gid, wpol);
         pdl_wait();
         mma_raw_tile_step<Fmt, BT, IsM1>(r0, q8_qs, q8_ds, 8, blk0, m_eff, gid, gth, acc);
-    } else if constexpr (BT >= 2 || Fmt == weights::DenseFormat::iq3_xxs ||
-                         Fmt == weights::DenseFormat::iq3_s) {
+    } else if constexpr (BT >= 2 || s8tc_uses_grid(Fmt)) {
         pdl_wait();
 #pragma unroll 1
         for (int i = 0; i < 4; ++i) {
@@ -423,9 +422,8 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     if (row0 < rows && blk_start < blk1) {
         const uint8_t* tp =
             w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
-        constexpr bool k_iq3 =
-            (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
-        if constexpr (BT >= 2 && (k_iq3 || (BT == 4 && (Fmt == weights::DenseFormat::q3_k ||
+        constexpr bool k_grid = s8tc_uses_grid(Fmt);
+        if constexpr (BT >= 2 && (k_grid || (BT == 4 && (Fmt == weights::DenseFormat::q3_k ||
                                                         Fmt == weights::DenseFormat::q4_k ||
                                                         Fmt == weights::DenseFormat::q5_k ||
                                                         Fmt == weights::DenseFormat::q6_k ||
@@ -439,7 +437,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m,
                                                        gid, gth, acc);
             }
-        } else if constexpr (BT == 1 && !k_iq3) {
+        } else if constexpr (BT == 1 && !k_grid) {
             if (blk1 - blk0 == 4 * k_warps) {
                 const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(
                     tp + static_cast<std::size_t>(blk_start + 0 * k_warps) * k_tb, lane, gid, wpol);
