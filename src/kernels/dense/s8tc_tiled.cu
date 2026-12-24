@@ -70,8 +70,7 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     constexpr std::size_t k_ds_stage = s8tc_tiled_ds_stage_elems<NOCT>();
     constexpr std::size_t k_qs_total_bytes = s8tc_tiled_qs_total_bytes<NOCT>();
     constexpr bool k_prefetch_w =
-        (NOCT <= 8 || k_warps <= 8) &&
-        (Fmt != weights::DenseFormat::iq3_xxs && Fmt != weights::DenseFormat::iq3_s);
+        (NOCT <= 8 || k_warps <= 8) && !s8tc_uses_grid(Fmt);
 
     extern __shared__ std::byte smem_raw[];
     auto* sm_qs = reinterpret_cast<int32_t*>(smem_raw);
@@ -165,7 +164,17 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
             const uint32_t b1 = static_cast<uint32_t>(qptr[4]);
             const int m0 = oct * 8 + 2 * gth;
 
-            if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+            if constexpr (Fmt == weights::DenseFormat::q2_k) {
+                const float ds0x = ds_buf[m0 * k_s8tc_tiled_ds_stride + k].x;
+                const float ds1x = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k].x;
+                int32_t s[4] = {0, 0, 0, 0};
+                int32_t h[4] = {0, 0, 0, 0};
+                mma_q2k_scale_min(s, h, a0, a1, a2, a3, b0, b1);
+                acc[oct][0] = fmaf(ds0x, fmaf(dw0, static_cast<float>(s[0]), -dm0 * static_cast<float>(h[0])), acc[oct][0]);
+                acc[oct][1] = fmaf(ds1x, fmaf(dw0, static_cast<float>(s[1]), -dm0 * static_cast<float>(h[1])), acc[oct][1]);
+                acc[oct][2] = fmaf(ds0x, fmaf(dw1, static_cast<float>(s[2]), -dm1 * static_cast<float>(h[2])), acc[oct][2]);
+                acc[oct][3] = fmaf(ds1x, fmaf(dw1, static_cast<float>(s[3]), -dm1 * static_cast<float>(h[3])), acc[oct][3]);
+            } else if constexpr (s8tc_scales_per_16(Fmt)) {
                 const float ds0x = ds_buf[m0 * k_s8tc_tiled_ds_stride + k].x;
                 const float ds1x = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k].x;
                 int32_t s[4] = {0, 0, 0, 0};

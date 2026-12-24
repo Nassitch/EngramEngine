@@ -108,10 +108,11 @@ std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bund
 }
 
 void check_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
-    ENGRAM_CHECK(info.shape.size() == want.size(),
-                 "dflash2: tensor rank mismatch for " + info.name);
     const bool reversed = (info.source_container == weights::Container::gguf);
     const std::size_t rank = want.size();
+    std::size_t have = info.shape.size();
+    while (reversed && have > rank && info.shape[have - 1u] == 1) --have;
+    ENGRAM_CHECK(have == rank, "dflash2: tensor rank mismatch for " + info.name);
     std::size_t idx = 0;
     for (int64_t d : want) {
         const std::size_t sidx = reversed ? (rank - 1u - idx) : idx;

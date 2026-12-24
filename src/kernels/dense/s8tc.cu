@@ -19,18 +19,17 @@ namespace {
 using namespace detail;
 
 template <weights::DenseFormat Fmt, int BT, bool IsM1, int Step, l2::Evict Evict,
-          bool FullK = false>
+          bool FullK = false, class Grid = S8tcGridGlobal<Fmt>>
 __device__ __forceinline__ void s8tc_accumulate_strided_k(
     const uint8_t* __restrict__ tp, const int32_t* __restrict__ q8_qs,
     const float2* __restrict__ q8_ds, int n_blks, int first_blk, int blk_end_arg, int loc_m,
-    int lane, int gid, int gth, uint64_t wpol, float (&acc)[BT][4]) {
+    int lane, int gid, int gth, uint64_t wpol, float (&acc)[BT][4],
+    const Grid& grid) {
     constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
-    constexpr bool k_iq3 =
-        (Fmt == weights::DenseFormat::iq3_xxs || Fmt == weights::DenseFormat::iq3_s);
     constexpr bool k_no_prefetch =
-        (BT >= 2 && k_iq3) || (BT == 4 && Fmt == weights::DenseFormat::q3_k);
+        (BT >= 2 && s8tc_uses_grid(Fmt)) || (BT == 4 && Fmt == weights::DenseFormat::q3_k);
     constexpr bool k_two_stage =
-        !k_no_prefetch && !k_iq3 &&
+        !k_no_prefetch && !s8tc_uses_grid(Fmt) &&
         (((Step == 4) && (BT == 3) &&
           (Fmt == weights::DenseFormat::q8_0 || Fmt == weights::DenseFormat::q4_0 ||
            Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::iq4_nl ||
@@ -46,7 +45,7 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
                 const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
                     tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
-                                                       gth, acc);
+                                                       gth, acc, grid);
             }
         } else if constexpr (k_two_stage) {
             RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(
@@ -54,7 +53,7 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
             if (first_blk + Step >= blk_end) {
                 pdl_wait();
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, first_blk, loc_m,
-                                                       gid, gth, acc);
+                                                       gid, gth, acc, grid);
             } else {
                 RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(
                     tp + static_cast<std::size_t>(first_blk + Step) * k_tb, lane, gid, wpol);
@@ -65,14 +64,14 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
                     const RawTile<Fmt> r2 = fetch_raw_tile<Fmt, Evict>(
                         tp + static_cast<std::size_t>(blk + 2 * Step) * k_tb, lane, gid, wpol);
                     mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, blk, loc_m,
-                                                           gid, gth, acc);
+                                                           gid, gth, acc, grid);
                     r0 = r1;
                     r1 = r2;
                 }
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r0, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
-                                                       gth, acc);
+                                                       gth, acc, grid);
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(r1, q8_qs, q8_ds, n_blks, blk + Step, loc_m,
-                                                       gid, gth, acc);
+                                                       gid, gth, acc, grid);
             }
         } else if constexpr (BT == 1 || BT == 3) {
             RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
@@ -86,7 +85,7 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
                         tp + static_cast<std::size_t>(blk + Step) * k_tb, lane, gid, wpol);
                 }
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
-                                                       gth, acc);
+                                                       gth, acc, grid);
                 cur = nxt;
             }
         } else {
@@ -99,11 +98,11 @@ __device__ __forceinline__ void s8tc_accumulate_strided_k(
                 const RawTile<Fmt> nxt = fetch_raw_tile<Fmt, Evict>(
                     tp + static_cast<std::size_t>(blk + Step) * k_tb, lane, gid, wpol);
                 mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid,
-                                                       gth, acc);
+                                                       gth, acc, grid);
                 cur = nxt;
             }
             mma_raw_tile_step<Fmt, BT, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, loc_m, gid, gth,
-                                                   acc);
+                                                   acc, grid);
         }
     } else {
         pdl_wait();
@@ -146,8 +145,16 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
         acc[bt][3] = 0.0f;
     }
 
+    constexpr int k_grid_words = k_s8tc_grid_words<Fmt>;
+    __shared__ uint32_t s_grid[k_grid_words > 0 ? k_grid_words : 1];
+    if constexpr (k_grid_words > 0) {
+        stage_s8tc_grid<Fmt>(s_grid, tid, Warps * 32);
+        __syncthreads();
+    }
+    const S8tcGridShared grid{s_grid};
+
     s8tc_accumulate_strided_k<Fmt, BT, IsM1, Warps, Evict, true>(
-        tp, q8_qs_sub, q8_ds_sub, n_blks, wid, n_blks, loc_m, lane, gid, gth, wpol, acc);
+        tp, q8_qs_sub, q8_ds_sub, n_blks, wid, n_blks, loc_m, lane, gid, gth, wpol, acc, grid);
 
     if constexpr (IsM1) {
         if constexpr (m1_use_dp4a(Fmt)) {
@@ -285,9 +292,17 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
         acc[bt][2] = 0.0f;
         acc[bt][3] = 0.0f;
     }
+    constexpr int k_grid_words = k_s8tc_grid_words<Fmt>;
+    __shared__ uint32_t s_grid[k_grid_words > 0 ? k_grid_words : 1];
+    if constexpr (k_grid_words > 0) {
+        stage_s8tc_grid<Fmt>(s_grid, tid, 128);
+        __syncthreads();
+    }
+    const S8tcGridShared grid{s_grid};
+
     const int first_blk = blk0 + wid;
     s8tc_accumulate_strided_k<Fmt, BT, IsM1, 4, Evict>(tp, q8_qs, q8_ds, n_blks, first_blk, blk1,
-                                                       loc_m, lane, gid, gth, wpol, acc);
+                                                       loc_m, lane, gid, gth, wpol, acc, grid);
 
     if constexpr (IsM1) {
         if constexpr (m1_use_dp4a(Fmt)) {
