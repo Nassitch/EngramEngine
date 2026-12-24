@@ -181,6 +181,160 @@ __device__ __forceinline__ void load_raw_row_32(const uint8_t* row_ptr, int blk,
     }
 }
 
+__device__ __forceinline__ uint32_t spread_codes2(uint32_t b) {
+    return (b & 3u) | ((b & 0x0Cu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18);
+}
+
+struct LowBitRow {
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+    uint32_t signs = 0u;
+    uint32_t meta = 0u;
+    __half2 dm{};
+};
+
+// lo/hi hold 2-bit codes (iq2: 8-bit grid indices) for columns gth*4 and gth*4+16 of one row block.
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ LowBitRow load_low_bit_row(const uint8_t* row_ptr, int blk, int gth) {
+    using F = weights::DenseFormat;
+    LowBitRow r{};
+    const int sub8 = blk & 7;
+    const int g_lo = gth >> 1;
+    const int g_hi = 2 + g_lo;
+    const int half = gth & 1;
+    const std::size_t kbx = static_cast<std::size_t>(blk >> 3);
+    if constexpr (Fmt == F::q2_0) {
+        const uint8_t* bp = row_ptr + static_cast<std::size_t>(blk >> 1) * sizeof(BlockQ2_0);
+        const uint8_t* q = bp + 2 + (blk & 1) * 8 + gth;
+        r.meta = load_u16_unaligned(bp);
+        r.lo = spread_codes2(q[0]);
+        r.hi = spread_codes2(q[4]);
+    } else if constexpr (Fmt == F::q2_k) {
+        const uint8_t* bp = row_ptr + kbx * sizeof(BlockQ2_K);
+        const uint8_t* q = bp + 16 + (sub8 >> 2) * 32 + gth * 4;
+        const int shift = 2 * (sub8 & 3);
+        r.lo = (load_u32_unaligned(q) >> shift) & 0x03030303u;
+        r.hi = (load_u32_unaligned(q + 16) >> shift) & 0x03030303u;
+        r.meta = load_u16_unaligned(bp + 2 * sub8);
+        r.dm = __floats2half2_rn(quant_f16_to_f32(load_u16_unaligned(bp + 80)),
+                                 quant_f16_to_f32(load_u16_unaligned(bp + 82)));
+    } else if constexpr (is_s8tc_iq1(Fmt)) {
+        uint32_t d = 0u, sc = 0u, neg = 0u, hi_idx = 0u;
+        const uint8_t* qs = nullptr;
+        if constexpr (Fmt == F::iq1_s) {
+            const uint8_t* bp = row_ptr + kbx * sizeof(BlockIQ1_S);
+            const uint32_t qh = load_u16_unaligned(bp + 34 + sub8 * 2);
+            d = load_u16_unaligned(bp);
+            sc = ((qh >> 12) & 7u) * 0x11u;
+            neg = (qh & 0x8000u) ? 0x0Fu : 0u;
+            hi_idx = qh & 0x0FFFu;
+            qs = bp + 2 + sub8 * 4;
+        } else {
+            const uint8_t* bp = row_ptr + kbx * sizeof(BlockIQ1_M);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                d |= (static_cast<uint32_t>(load_u16_unaligned(bp + 48 + 2 * i)) >> 12) << (4 * i);
+            }
+            const uint32_t sw =
+                static_cast<uint32_t>(load_u16_unaligned(bp + 48 + 2 * (sub8 >> 1))) >>
+                (6 * (sub8 & 1));
+            const uint32_t qh = load_u16_unaligned(bp + 32 + 2 * sub8);
+            sc = (sw & 7u) | (((sw >> 3) & 7u) << 4);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                hi_idx |= ((qh >> (4 * l)) & 7u) << (3 * l);
+                neg |= ((qh >> (4 * l + 3)) & 1u) << l;
+            }
+            qs = bp + sub8 * 4;
+        }
+        const uint32_t i_lo = qs[g_lo] | (((hi_idx >> (3 * g_lo)) & 7u) << 8);
+        const uint32_t i_hi = qs[g_hi] | (((hi_idx >> (3 * g_hi)) & 7u) << 8);
+        r.lo = (__ldg(iq_dev::k_iq1s_grid + i_lo) >> (4 * half)) & 0x03030303u;
+        r.hi = (__ldg(iq_dev::k_iq1s_grid + i_hi) >> (4 * half)) & 0x03030303u;
+        r.meta = d | (sc << 16) | (neg << 24);
+    } else {
+        static_assert(is_s8tc_iq2(Fmt));
+        uint32_t d = 0u, sc = 0u, hi_idx = 0u, s_lo = 0u, s_hi = 0u;
+        if constexpr (Fmt == F::iq2_xxs) {
+            const uint8_t* bp = row_ptr + kbx * sizeof(BlockIQ2_XXS);
+            const uint32_t a0 = load_u32_unaligned(bp + 2 + sub8 * 8);
+            const uint32_t a1 = load_u32_unaligned(bp + 6 + sub8 * 8);
+            d = load_u16_unaligned(bp);
+            sc = (a1 >> 28) * 0x11u;
+            r.lo = (a0 >> (8 * g_lo)) & 0xFFu;
+            r.hi = (a0 >> (8 * g_hi)) & 0xFFu;
+            s_lo = unpack_iq_ksigns(a1 >> (7 * g_lo));
+            s_hi = unpack_iq_ksigns(a1 >> (7 * g_hi));
+        } else if constexpr (Fmt == F::iq2_xs) {
+            const uint8_t* bp = row_ptr + kbx * sizeof(BlockIQ2_XS);
+            const uint8_t* q = bp + 2 + sub8 * 8;
+            d = load_u16_unaligned(bp);
+            sc = bp[66 + sub8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) hi_idx |= (q[2 * l + 1] & 1u) << (2 * l);
+            r.lo = q[2 * g_lo];
+            r.hi = q[2 * g_hi];
+            s_lo = unpack_iq_ksigns(static_cast<uint32_t>(q[2 * g_lo + 1] >> 1));
+            s_hi = unpack_iq_ksigns(static_cast<uint32_t>(q[2 * g_hi + 1] >> 1));
+        } else {
+            const uint8_t* bp = row_ptr + kbx * sizeof(BlockIQ2_S);
+            d = load_u16_unaligned(bp);
+            sc = bp[74 + sub8];
+            hi_idx = bp[66 + sub8];
+            r.lo = bp[2 + sub8 * 4 + g_lo];
+            r.hi = bp[2 + sub8 * 4 + g_hi];
+            s_lo = bp[34 + sub8 * 4 + g_lo];
+            s_hi = bp[34 + sub8 * 4 + g_hi];
+        }
+        r.signs = ((s_lo >> (4 * half)) & 0x0Fu) | (((s_hi >> (4 * half)) & 0x0Fu) << 4);
+        r.meta = d | (sc << 16) | (hi_idx << 24);
+    }
+    return r;
+}
+
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void store_low_bit_tile(void* dst_tiles, int wid, int lane,
+                                                   const LowBitRow& r0, const LowBitRow& r1) {
+    using F = weights::DenseFormat;
+    const int gid = lane >> 2;
+    const bool first = (lane & 3) == 0;
+    const uint32_t codes = r0.lo | (r0.hi << 2) | (r1.lo << 4) | (r1.hi << 6);
+    if constexpr (Fmt == F::q2_0) {
+        auto* t = static_cast<S8tcTileQ2_0*>(dst_tiles) + wid;
+        t->ql[lane] = codes;
+        if (first) {
+            t->d[gid] = __ushort_as_half(static_cast<uint16_t>(r0.meta));
+            t->d[gid + 8] = __ushort_as_half(static_cast<uint16_t>(r1.meta));
+        }
+    } else if constexpr (Fmt == F::q2_k) {
+        auto* t = static_cast<S8tcTileQ2_K*>(dst_tiles) + wid;
+        t->ql[lane] = codes;
+        if (first) {
+            t->dm[gid] = r0.dm;
+            t->dm[gid + 8] = r1.dm;
+            t->sc[gid] = static_cast<uint16_t>(r0.meta);
+            t->sc[gid + 8] = static_cast<uint16_t>(r1.meta);
+        }
+    } else if constexpr (is_s8tc_iq1(Fmt)) {
+        auto* t = static_cast<S8tcTileIQ1*>(dst_tiles) + wid;
+        t->ql[lane] = codes;
+        if (first) {
+            t->meta[gid] = r0.meta;
+            t->meta[gid + 8] = r1.meta;
+        }
+    } else {
+        auto* t = static_cast<S8tcTileIQ2*>(dst_tiles) + wid;
+        if ((lane & 1) == 0) {
+            t->idx[lane >> 1] = r0.lo | (r0.hi << 8) | (r1.lo << 16) | (r1.hi << 24);
+        }
+        t->signs[lane] = static_cast<uint16_t>(r0.signs | (r1.signs << 8));
+        if (first) {
+            t->meta[gid] = r0.meta;
+            t->meta[gid + 8] = r1.meta;
+        }
+    }
+}
+
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(128)
 repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_tiles, int rows,
@@ -196,6 +350,20 @@ repack_s8tc_kernel(const uint8_t* __restrict__ src_raw, void* __restrict__ dst_t
     const int gth = lane & 3;
     const int r0 = tile_idx * 16 + gid;
     const int r1 = r0 + 8;
+
+    if constexpr (Fmt == weights::DenseFormat::q2_0 || Fmt == weights::DenseFormat::q2_k ||
+                  is_s8tc_iq1(Fmt) || is_s8tc_iq2(Fmt)) {
+        LowBitRow lr0{};
+        LowBitRow lr1{};
+        if (r0 < rows) {
+            lr0 = load_low_bit_row<Fmt>(src_raw + static_cast<std::size_t>(r0) * row_bytes, blk, gth);
+        }
+        if (r1 < rows) {
+            lr1 = load_low_bit_row<Fmt>(src_raw + static_cast<std::size_t>(r1) * row_bytes, blk, gth);
+        }
+        store_low_bit_tile<Fmt>(dst_tiles, wid, lane, lr0, lr1);
+        return;
+    }
 
     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
     float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
@@ -403,20 +571,7 @@ dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __r
     auto store4 = [&](int r, int k_off, uint32_t word, float dw, float dm, bool hi_q6) {
         if (r >= rows) return;
         float f[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
-                const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-                f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
-            } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                                 Fmt == weights::DenseFormat::q5_k) {
-                const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
-                f[j] = fmaf(dw, static_cast<float>(b), -dm);
-            } else {
-                const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-                f[j] = dw * static_cast<float>(b);
-            }
-        }
+        decode_s8tc_word4<Fmt>(word, dw, dm, hi_q6, f);
         uint2 out;
         reinterpret_cast<__nv_bfloat162*>(&out)[0] = __floats2bfloat162_rn(f[0], f[1]);
         reinterpret_cast<__nv_bfloat162*>(&out)[1] = __floats2bfloat162_rn(f[2], f[3]);
@@ -433,25 +588,6 @@ dequant_s8tc_bf16_kernel(const uint8_t* __restrict__ w_tiles, __nv_bfloat16* __r
 }
 
 template <weights::DenseFormat Fmt>
-__device__ __forceinline__ void decode_s8tc_4(uint32_t word, float dw, float dm, bool hi_q6,
-                                              float (&f)[4]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
-            const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-            f[j] = (hi_q6 ? dm : dw) * static_cast<float>(b);
-        } else if constexpr (Fmt == weights::DenseFormat::q4_k ||
-                             Fmt == weights::DenseFormat::q5_k) {
-            const int b = static_cast<int>((word >> (j * 8)) & 0xFFu);
-            f[j] = fmaf(dw, static_cast<float>(b), -dm);
-        } else {
-            const int8_t b = static_cast<int8_t>((word >> (j * 8)) & 0xFFu);
-            f[j] = dw * static_cast<float>(b);
-        }
-    }
-}
-
-template <weights::DenseFormat Fmt>
 __device__ __forceinline__ void reduce_fp8_amax_range(const uint8_t* __restrict__ tp,
                                                       int blk_begin, int blk_end, int wid, int lane,
                                                       int gid, int gth, float (&sm_amax)[4][16],
@@ -465,13 +601,13 @@ __device__ __forceinline__ void reduce_fp8_amax_range(const uint8_t* __restrict_
         unpack_s8tc_tile<Fmt, l2::Evict::none>(tp + static_cast<std::size_t>(blk) * k_tb, lane,
                                                gid, 0ULL, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
         float f[4];
-        decode_s8tc_4<Fmt>(a0, dw0, dm0, false, f);
+        decode_s8tc_word4<Fmt>(a0, dw0, dm0, false, f);
         local0 = fmaxf(local0, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
-        decode_s8tc_4<Fmt>(a2, dw0, dm0, true, f);
+        decode_s8tc_word4<Fmt>(a2, dw0, dm0, true, f);
         local0 = fmaxf(local0, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
-        decode_s8tc_4<Fmt>(a1, dw1, dm1, false, f);
+        decode_s8tc_word4<Fmt>(a1, dw1, dm1, false, f);
         local1 = fmaxf(local1, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
-        decode_s8tc_4<Fmt>(a3, dw1, dm1, true, f);
+        decode_s8tc_word4<Fmt>(a3, dw1, dm1, true, f);
         local1 = fmaxf(local1, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
     }
     local0 = fmaxf(local0, __shfl_xor_sync(0xFFFFFFFFu, local0, 1));
@@ -511,18 +647,18 @@ __device__ __forceinline__ void write_8bit_range(const uint8_t* __restrict__ tp,
         const int k0 = blk * 32 + gth * 4;
         float f[4];
         if (r0 < rows) {
-            decode_s8tc_4<Fmt>(a0, dw0, dm0, false, f);
+            decode_s8tc_word4<Fmt>(a0, dw0, dm0, false, f);
             *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r0) * cols + k0) =
                 pack4(f, inv0);
-            decode_s8tc_4<Fmt>(a2, dw0, dm0, true, f);
+            decode_s8tc_word4<Fmt>(a2, dw0, dm0, true, f);
             *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r0) * cols + k0 + 16) =
                 pack4(f, inv0);
         }
         if (r1 < rows) {
-            decode_s8tc_4<Fmt>(a1, dw1, dm1, false, f);
+            decode_s8tc_word4<Fmt>(a1, dw1, dm1, false, f);
             *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r1) * cols + k0) =
                 pack4(f, inv1);
-            decode_s8tc_4<Fmt>(a3, dw1, dm1, true, f);
+            decode_s8tc_word4<Fmt>(a3, dw1, dm1, true, f);
             *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r1) * cols + k0 + 16) =
                 pack4(f, inv1);
         }
@@ -772,30 +908,9 @@ void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int
     const auto* raw = static_cast<const uint8_t*>(src_raw);
     detail::dispatch_s8tc_fmt(fmt, "dense::repack_to_s8tc: unsupported format", [&](auto fmt_c) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
-        std::size_t row_bytes = 0;
-        if constexpr (k_fmt == weights::DenseFormat::q4_0) {
-            row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ4_0);
-        } else if constexpr (k_fmt == weights::DenseFormat::q5_0) {
-            row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ5_0);
-        } else if constexpr (k_fmt == weights::DenseFormat::q8_0) {
-            row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockQ8_0);
-        } else if constexpr (k_fmt == weights::DenseFormat::q3_k) {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ3_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::q4_k) {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ4_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::q5_k) {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ5_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::q6_k) {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockQ6_K);
-        } else if constexpr (k_fmt == weights::DenseFormat::iq4_nl) {
-            row_bytes = static_cast<std::size_t>(cols / 32) * sizeof(BlockIQ4_NL);
-        } else if constexpr (k_fmt == weights::DenseFormat::iq4_xs) {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ4_XS);
-        } else if constexpr (k_fmt == weights::DenseFormat::iq3_xxs) {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ3_XXS);
-        } else {
-            row_bytes = static_cast<std::size_t>(cols / 256) * sizeof(BlockIQ3_S);
-        }
+        constexpr weights::FormatSpec k_spec = weights::dense_spec(k_fmt);
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(cols / k_spec.qk) * k_spec.block_bytes;
         repack_s8tc_kernel<k_fmt><<<grid, 128, 0, stream>>>(raw, dst_tiles, rows, cols, row_bytes);
     });
     CUDA_CHECK(cudaGetLastError());
